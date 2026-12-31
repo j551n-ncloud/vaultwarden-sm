@@ -35,7 +35,8 @@ use crate::{
         models::{
             AttachmentId, CipherId, Collection, CollectionId, CustomPermission, Device, DeviceId, DeviceType,
             EmergencyAccessId, Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, OrganizationId,
-            SendFileId, SendId, User, UserId, custom_roles_enabled,
+            SendFileId, SendId, SmAccessToken, SmAccessTokenId, SmPrincipal, SmServiceAccount, SmServiceAccountId,
+            User, UserId, custom_roles_enabled,
         },
     },
     error::Error,
@@ -62,6 +63,7 @@ static JWT_ADMIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|admin",
 static JWT_SEND_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|send", CONFIG.domain_origin()));
 static JWT_ORG_API_KEY_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|api.organization", CONFIG.domain_origin()));
+static JWT_SM_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|secrets-manager", CONFIG.domain_origin()));
 static JWT_FILE_DOWNLOAD_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|file_download", CONFIG.domain_origin()));
 static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
@@ -182,6 +184,10 @@ pub fn decode_send(token: &str) -> Result<BasicJwtClaims, Error> {
 
 pub fn decode_api_org(token: &str) -> Result<OrgApiKeyLoginJwtClaims, Error> {
     decode_jwt(token, JWT_ORG_API_KEY_ISSUER.to_string())
+}
+
+pub fn decode_sm_login(token: &str) -> Result<SmLoginJwtClaims, Error> {
+    decode_jwt(token, JWT_SM_ISSUER.to_string())
 }
 
 pub fn decode_file_download(token: &str) -> Result<FileDownloadClaims, Error> {
@@ -432,6 +438,43 @@ pub fn generate_organization_api_key_login_claims(
         client_id: format!("organization.{org_id}"),
         client_sub: org_id,
         scope: vec!["api.organization".into()],
+    }
+}
+
+/// The bearer token of a machine account. It has its own issuer, so no other endpoint accepts it as a login.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SmLoginJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: SmServiceAccountId,
+
+    pub client_id: SmAccessTokenId,
+    pub organization: OrganizationId,
+    pub scope: Vec<String>,
+}
+
+impl SmLoginJwtClaims {
+    /// Valid for an hour, but never longer than the access token it was issued for.
+    pub fn new(token: &SmAccessToken, org_id: OrganizationId) -> Self {
+        let time_now = Utc::now();
+        let mut exp = time_now + TimeDelta::try_hours(1).unwrap();
+        if let Some(expires_at) = token.expires_at {
+            exp = exp.min(expires_at.and_utc());
+        }
+        Self {
+            nbf: time_now.timestamp(),
+            exp: exp.timestamp(),
+            iss: JWT_SM_ISSUER.to_string(),
+            sub: token.service_account_uuid.clone(),
+            client_id: token.uuid.clone(),
+            organization: org_id,
+            scope: AuthMethod::MachineAccount.scope_vec(),
+        }
     }
 }
 
@@ -732,6 +775,75 @@ impl<'r> FromRequest<'r> for Headers {
             ip,
         })
     }
+}
+
+/// A user or a machine account, for the Secrets Manager endpoints both can call.
+pub struct SmHeaders {
+    pub principal: SmPrincipal,
+    /// Unknown for a machine account, which has no device
+    pub device_type: Option<i32>,
+    pub ip: ClientIp,
+}
+
+impl From<Headers> for SmHeaders {
+    fn from(headers: Headers) -> Self {
+        Self {
+            principal: SmPrincipal::User(headers.user.uuid),
+            device_type: Some(headers.device.atype),
+            ip: headers.ip,
+        }
+    }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for SmHeaders {
+    type Error = &'static str;
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let bearer = request.headers().get_one("Authorization").and_then(|a| a.strip_prefix("Bearer "));
+
+        // The issuer isn't verified yet here, it only picks the check which then verifies all of the token
+        let is_machine = bearer.and_then(unverified_issuer).is_some_and(|iss| iss == *JWT_SM_ISSUER);
+        let Some(token) = bearer.filter(|_| is_machine) else {
+            return Outcome::Success(try_outcome!(Headers::from_request(request).await).into());
+        };
+
+        let Ok(claims) = decode_sm_login(token) else {
+            err_handler!("Invalid claim")
+        };
+        let Outcome::Success(ip) = ClientIp::from_request(request).await else {
+            err_handler!("Error getting Client IP")
+        };
+        let Outcome::Success(conn) = DbConn::from_request(request).await else {
+            err_handler!("Error getting DB")
+        };
+
+        // Looked up on every request, so that a revoked token stops working at once
+        let Some(access_token) = SmAccessToken::find_by_uuid(&claims.client_id, &conn).await else {
+            err_handler!("Access token was revoked")
+        };
+        if access_token.is_expired() || access_token.service_account_uuid != claims.sub {
+            err_handler!("Access token is expired or invalid")
+        }
+        let Some(account) = SmServiceAccount::find_by_uuid(&access_token.service_account_uuid, &conn).await else {
+            err_handler!("Machine account doesn't exist")
+        };
+
+        Outcome::Success(Self {
+            principal: SmPrincipal::Machine {
+                service_account_uuid: account.uuid,
+                org_uuid: account.org_uuid,
+            },
+            device_type: None,
+            ip,
+        })
+    }
+}
+
+fn unverified_issuer(token: &str) -> Option<String> {
+    let payload = data_encoding::BASE64URL_NOPAD.decode(token.split('.').nth(1)?.as_bytes()).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    claims.get("iss")?.as_str().map(str::to_owned)
 }
 
 pub struct OrgHeaders {
@@ -1450,6 +1562,7 @@ impl<'r> FromRequest<'r> for ClientVersion {
 #[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMethod {
+    MachineAccount,
     OrgApiKey,
     Password,
     Sso,
@@ -1460,6 +1573,7 @@ pub enum AuthMethod {
 impl AuthMethod {
     pub fn scope(&self) -> String {
         match self {
+            Self::MachineAccount => "api.secrets".to_owned(),
             Self::OrgApiKey => "api.organization".to_owned(),
             Self::UserApiKey => "api".to_owned(),
             Self::Password | Self::Sso | Self::Webauthn => "api offline_access".to_owned(),

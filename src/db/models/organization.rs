@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, TwoFactor, User, UserId,
+    OrgPolicy, OrgPolicyType, SmSecretLink, TwoFactor, User, UserId, sm_is_supported,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -421,7 +421,7 @@ impl Organization {
             "useSso": false, // Not supported
             "useKeyConnector": false, // Not supported
             "usePasswordManager": true,
-            "useSecretsManager": false, // Not supported (Not AGPLv3 Licensed)
+            "useSecretsManager": sm_is_supported(), // Our own implementation, not Bitwarden's
             "selfHost": true,
             "useApi": true,
             "useDisableSMAdsForUsers": true, // Hide Secrets Manager ads
@@ -779,6 +779,7 @@ impl Organization {
         OrgPolicy::delete_all_by_organization(&self.uuid, conn).await?;
         Group::delete_all_by_organization(&self.uuid, conn).await?;
         OrganizationApiKey::delete_all_by_organization(&self.uuid, conn).await?;
+        super::secrets_manager::delete_all_by_organization(&self.uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(organizations::table.filter(organizations::uuid.eq(self.uuid)))
@@ -851,7 +852,7 @@ impl Membership {
             "useSso": false, // Not supported
             "ssoEnabled": false,
             "useKeyConnector": false,
-            "useSecretsManager": false, // Not supported (Not AGPLv3 Licensed)
+            "useSecretsManager": sm_is_supported(), // Our own implementation, not Bitwarden's
             "usePasswordManager": true,
             "useCustomPermissions": true,
             "useActivateAutofillPolicy": false,
@@ -878,7 +879,7 @@ impl Membership {
             "familySponsorshipLastSyncDate": null,
             "familySponsorshipValidUntil": null,
             "familySponsorshipToDelete": null,
-            "accessSecretsManager": false,
+            "accessSecretsManager": self.can_access_secrets_manager(),
             "accessPam": false,
             // limit collection creation to managers with access_all permission to prevent issues
             "limitCollectionCreation": self.atype < MembershipType::Manager || !self.access_all,
@@ -903,7 +904,7 @@ impl Membership {
         })
     }
 
-    // Used by admins to view other members, so nothing here may depend on this member's status
+    // Used by admins to view other members, so nothing here they can edit may depend on this member's status
     pub async fn to_json_details_for_admin(
         &self,
         include_collections: bool,
@@ -990,7 +991,8 @@ impl Membership {
             "ssoBound": false, // Not supported
             "claimedByOrganization": false, // Means not managed via the Members UI, like SSO
             "usesKeyConnector": false, // Not supported
-            "accessSecretsManager": false, // Not supported (Not AGPLv3 Licensed)
+            // By role and status and not a setting of the member, so the clients have nothing to send back
+            "accessSecretsManager": self.can_access_secrets_manager(),
 
             "object": "organizationUserUserDetails",
         })
@@ -1143,6 +1145,7 @@ impl Membership {
                         ),
                     )
                     .execute(conn)?;
+                    SmSecretLink::delete_all_to_personal_entries(&org_uuid, &user_uuid, conn)?;
                     Ok(converted)
                 })
                 .map_res("Error removing user from organization")
@@ -1190,6 +1193,18 @@ impl Membership {
 
     pub fn has_full_access(&self) -> bool {
         (self.access_all || self.atype >= MembershipType::Admin) && self.has_status(MembershipStatus::Confirmed)
+    }
+
+    /// The Secrets Manager is only for confirmed Owners and Admins. [`SmPrincipal::is_admin_of`] checks this too.
+    ///
+    /// [`SmPrincipal::is_admin_of`]: super::SmPrincipal::is_admin_of
+    pub fn is_secrets_manager_admin(&self) -> bool {
+        self.atype >= MembershipType::Admin && self.has_status(MembershipStatus::Confirmed)
+    }
+
+    /// Whether the clients should offer the member the Secrets Manager.
+    pub fn can_access_secrets_manager(&self) -> bool {
+        sm_is_supported() && self.is_secrets_manager_admin()
     }
 
     /// Whether this member may edit every collection and the items in them in the Admin Console: every member with
@@ -2015,5 +2030,54 @@ mod tests {
         assert!(empty.shown_custom_permissions().is_empty());
         assert!(!empty.can_list_all_collections() && !empty.can_list_all_ciphers());
         test_flag::CUSTOM_ROLES_ENABLED.set(None);
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn the_secrets_manager_is_offered_to_confirmed_admins_where_it_works() {
+        use super::super::SmPrincipal;
+        use crate::db::{ACTIVE_DB_TYPE, DbConnType, test_db};
+
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let confirmed = MembershipStatus::Confirmed as i32;
+            let mut members = Vec::new();
+            for (role, status, expected) in [
+                (Owner, confirmed, true),
+                (Admin, confirmed, true),
+                (Manager, confirmed, false),
+                (Custom, confirmed, false),
+                (User, confirmed, false),
+                (Owner, MembershipStatus::Invited as i32, false),
+                (Admin, MembershipStatus::Accepted as i32, false),
+                (Owner, confirmed - ACTIVATE_REVOKE_DIFF, false),
+                (Admin, MembershipStatus::Invited as i32 - ACTIVATE_REVOKE_DIFF, false),
+            ] {
+                let mut member = test_db::member(&conn, &org.uuid, role, &[]).await.1;
+                member.status = status;
+                member.save(&conn).await.unwrap();
+                members.push((member, expected));
+            }
+
+            // Off until the type of the database is known, which is how it stays with the other databases
+            for supported in [false, true] {
+                if supported {
+                    assert!(ACTIVE_DB_TYPE.set(DbConnType::Sqlite).is_ok());
+                }
+                assert_eq!(org.to_json()["useSecretsManager"], supported);
+                for (member, expected) in &members {
+                    let context = format!("{supported} {} {}", member.atype, member.status);
+                    let profile = member.to_json(&conn).await;
+                    let details = member.to_json_details_for_admin(false, false, &conn).await;
+                    assert_eq!(profile["useSecretsManager"], supported, "{context}");
+                    assert_eq!(profile["accessSecretsManager"], supported && *expected, "{context}");
+                    assert_eq!(details["accessSecretsManager"], supported && *expected, "{context}");
+                    // The server decides the same way as what it tells the clients
+                    let principal = SmPrincipal::User(member.user_uuid.clone());
+                    assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");
+                }
+            }
+        });
     }
 }

@@ -2906,7 +2906,7 @@ fn get_billing_warnings(_org_id: OrganizationId, _headers: OrgMemberHeaders) -> 
 fn get_self_host_billing_metadata(_org_id: OrganizationId, _headers: OrgMemberHeaders) -> Json<Value> {
     // Prevent a 404 error, which also causes Javascript errors.
     Json(json!({
-        "isOnSecretsManagerStandalone": false, // Secrets Manager is not supported by Vaultwarden
+        "isOnSecretsManagerStandalone": false, // There is always the Password Manager too
         "organizationOccupiedSeats": 0 // Vaultwarden does not count seats
     }))
 }
@@ -4248,6 +4248,20 @@ mod tests {
     use super::*;
     #[cfg(sqlite)]
     use crate::db::{models::test_flag, test_db};
+
+    #[test]
+    fn requests_for_members_may_name_the_secrets_manager() {
+        // It follows from the role here, so the setting the clients send is ignored
+        let settings = json!({ "type": 1, "collections": [], "groups": [], "permissions": {} });
+        for value in [json!(true), json!(false), json!(null)] {
+            let mut request = settings.clone();
+            request["accessSecretsManager"] = value;
+            request["accessPam"] = json!(false);
+            assert!(serde_json::from_value::<EditUserData>(request.clone()).is_ok());
+            request["emails"] = json!(["user@example.com"]);
+            assert!(serde_json::from_value::<InviteData>(request).is_ok());
+        }
+    }
 
     #[test]
     fn custom_members_manage_users_and_custom_members_only() {

@@ -7,12 +7,13 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult, JsonResult},
-    auth::{AccessEventLogsHeaders, Headers},
+    auth::{AccessEventLogsHeaders, Headers, SmHeaders},
     db::{
         DbConn, DbPool,
         models::{
             Cipher, CipherAccessScope, CipherId, CustomPermission, Event, EventType, Membership, MembershipId,
-            MembershipType, OrganizationId, Send, SendId, UserId,
+            MembershipType, OrganizationId, Send, SendId, SmPrincipal, SmProjectId, SmSecretId, SmServiceAccountId,
+            UserId,
         },
     },
     error::MapResult,
@@ -173,7 +174,7 @@ async fn get_user_events(
     })))
 }
 
-fn get_continuation_token(events_json: &[Value]) -> Option<&str> {
+pub(super) fn get_continuation_token(events_json: &[Value]) -> Option<&str> {
     // When the length of the vec equals the max page_size there probably is more data
     // When it is less, then all events are loaded.
     #[expect(clippy::cast_possible_truncation, reason = "PAGE_SIZE fits within usize")]
@@ -432,6 +433,52 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
     }
 
     Event::save_user_event(events, conn).await.unwrap_or(());
+}
+
+/// What a Secrets Manager event is about.
+#[derive(Clone, Copy)]
+pub enum SmEventTarget<'a> {
+    Secret(&'a SmSecretId),
+    Project(&'a SmProjectId),
+    ServiceAccount(&'a SmServiceAccountId),
+    /// A vault entry which was changed together with the secret it is connected to
+    VaultEntry(&'a CipherId, &'a SmSecretId),
+}
+
+/// Logs who did what to a secret, project or machine account. Only ids are logged, never names or values: the server
+/// has those encrypted only, but they don't belong here either way.
+pub async fn log_sm_event(
+    event_type: EventType,
+    target: SmEventTarget<'_>,
+    org_id: &OrganizationId,
+    headers: &SmHeaders,
+    conn: &DbConn,
+) {
+    if !CONFIG.org_events_enabled() {
+        return;
+    }
+    let mut event = Event::new(event_type as i32, None);
+    // A machine account can't manage machine accounts, so this never overwrites the acting one below
+    match target {
+        SmEventTarget::Secret(id) => event.secret_uuid = Some(id.clone()),
+        SmEventTarget::Project(id) => event.project_uuid = Some(id.clone()),
+        SmEventTarget::ServiceAccount(id) => event.service_account_uuid = Some(id.clone()),
+        SmEventTarget::VaultEntry(cipher_id, id) => {
+            event.cipher_uuid = Some(cipher_id.clone());
+            event.secret_uuid = Some(id.clone());
+        }
+    }
+    match &headers.principal {
+        SmPrincipal::User(user_id) => event.act_user_uuid = Some(user_id.clone()),
+        SmPrincipal::Machine {
+            service_account_uuid,
+            ..
+        } => event.service_account_uuid = Some(service_account_uuid.clone()),
+    }
+    event.org_uuid = Some(org_id.clone());
+    event.device_type = headers.device_type;
+    event.ip_address = Some(headers.ip.ip.to_string());
+    event.save(conn).await.unwrap_or(());
 }
 
 pub async fn event_cleanup_job(pool: DbPool) {

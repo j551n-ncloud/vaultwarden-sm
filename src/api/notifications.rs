@@ -452,10 +452,12 @@ impl WebSocketUsers {
         ut: UpdateType,
         cipher: &Cipher,
         user_ids: &[UserId],
-        device: &Device,
+        // The acting one, a machine account of the Secrets Manager has none
+        device: impl Into<Option<&Device>>,
         collection_uuids: Option<Vec<CollectionId>>,
         conn: &DbConn,
     ) {
+        let device = device.into();
         // Skip any processing if both WebSockets and Push are not active
         if *NOTIFICATIONS_DISABLED {
             return;
@@ -482,7 +484,7 @@ impl WebSocketUsers {
                 ("RevisionDate".into(), revision_date),
             ],
             ut,
-            Some(&device.uuid), // Acting device id (unique device/app uuid)
+            device.map(|d| &d.uuid), // Acting device id (unique device/app uuid)
         );
 
         if CONFIG.enable_websocket() {
@@ -491,7 +493,10 @@ impl WebSocketUsers {
             }
         }
 
-        if CONFIG.push_enabled() && user_ids.len() == 1 {
+        if CONFIG.push_enabled()
+            && user_ids.len() == 1
+            && let Some(device) = device
+        {
             push_cipher_update(ut, cipher, device, conn).await;
         }
     }

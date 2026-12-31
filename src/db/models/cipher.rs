@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Archive, Attachment, CollectionCipher, CollectionId, Favorite, FolderCipher, FolderId, Group, Membership,
-    MembershipStatus, OrganizationId, User, UserId, access_rank,
+    MembershipStatus, OrganizationId, SmSecretLink, User, UserId, access_rank,
     organization::{ORG_ADMIN_ATYPES, custom_edit_any_collection},
 };
 
@@ -72,7 +72,7 @@ pub fn is_data_blob_encrypted(data: &str) -> bool {
 }
 
 /// [`is_data_blob_encrypted`] for `data` that was already parsed.
-fn is_blob_value(data: &Value) -> bool {
+pub(super) fn is_blob_value(data: &Value) -> bool {
     data.get("format_version").is_some()
 }
 
@@ -609,6 +609,7 @@ impl Cipher {
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         Attachment::delete_all_by_cipher(&self.uuid, conn).await?;
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
+        SmSecretLink::delete_all_by_cipher(&self.uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))

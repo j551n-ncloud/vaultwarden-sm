@@ -7,6 +7,7 @@ mod events;
 mod folders;
 mod organizations;
 mod public;
+mod secrets_manager;
 mod sends;
 pub mod webauthn_login;
 
@@ -51,6 +52,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut webauthn_login::routes());
     routes.append(&mut sends::routes());
     routes.append(&mut public::routes());
+    routes.append(&mut secrets_manager::routes());
     routes.append(&mut eq_domains_routes);
     routes.append(&mut hibp_routes);
     routes.append(&mut meta_routes);

@@ -11,7 +11,9 @@ mod folder;
 mod group;
 mod org_policy;
 mod organization;
+mod secrets_manager;
 mod send;
+mod sm_secret_link;
 mod sso_auth;
 mod two_factor;
 mod two_factor_duo_context;
@@ -29,7 +31,7 @@ pub use self::device::{Device, DeviceId, DeviceType, DeviceWithAuthRequest, Push
 pub use self::emergency_access::{
     EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType,
 };
-pub use self::event::{Event, EventType};
+pub use self::event::{Event, EventPosition, EventType};
 pub use self::favorite::Favorite;
 pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::group::{CollectionGroup, Group, GroupId, GroupUser};
@@ -43,7 +45,13 @@ pub use self::organization::{
     CustomPermission, Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization,
     OrganizationApiKey, OrganizationId, custom_roles_enabled,
 };
+pub use self::secrets_manager::{
+    SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmGrantedAccess, SmLinkChange, SmPrincipal, SmProject,
+    SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId, SmSecretInfo, SmSecretVersion,
+    SmSecretVersionId, SmServiceAccount, SmServiceAccountId, SmUpdate, sm_is_supported, sm_unsupported_error,
+};
 pub use self::send::{Send, SendAuthType, SendFileId, SendId, SendOTP, SendType};
+pub use self::sm_secret_link::{SmConnection, SmLinkField, SmLinkRequest, SmLinkStatus, SmSecretLink, SmVaultPassword};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
 pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;

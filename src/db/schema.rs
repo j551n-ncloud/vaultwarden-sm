@@ -82,6 +82,9 @@ table! {
         provider_user_uuid -> Nullable<Text>,
         provider_org_uuid -> Nullable<Text>,
         send_uuid -> Nullable<Text>,
+        secret_uuid -> Nullable<Text>,
+        project_uuid -> Nullable<Text>,
+        service_account_uuid -> Nullable<Text>,
     }
 }
 
@@ -416,6 +419,90 @@ table! {
     }
 }
 
+table! {
+    sm_projects (uuid) {
+        uuid -> Text,
+        org_uuid -> Text,
+        name -> Text,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
+    }
+}
+
+table! {
+    sm_secrets (uuid) {
+        uuid -> Text,
+        org_uuid -> Text,
+        project_uuid -> Nullable<Text>,
+        key -> Text,
+        value -> Text,
+        note -> Text,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
+        deleted_at -> Nullable<Timestamp>,
+        from_vault -> Bool,
+    }
+}
+
+table! {
+    sm_secret_links (secret_uuid) {
+        secret_uuid -> Text,
+        cipher_uuid -> Text,
+        field -> Text,
+        field_name -> Nullable<Text>,
+        kept_different -> Bool,
+        known_updated_at -> Timestamp,
+        known_password_date -> Nullable<Timestamp>,
+        secret_changed_at -> Nullable<Timestamp>,
+        secret_changed_by_service_account_uuid -> Nullable<Text>,
+        secret_changed_by_member_uuid -> Nullable<Text>,
+    }
+}
+
+table! {
+    sm_secret_versions (uuid) {
+        uuid -> Text,
+        secret_uuid -> Text,
+        value -> Text,
+        version_date -> Timestamp,
+        editor_service_account_uuid -> Nullable<Text>,
+        editor_member_uuid -> Nullable<Text>,
+        from_vault -> Bool,
+    }
+}
+
+table! {
+    sm_service_accounts (uuid) {
+        uuid -> Text,
+        org_uuid -> Text,
+        name -> Text,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
+        may_change_vault -> Bool,
+    }
+}
+
+table! {
+    sm_access_policies (service_account_uuid, project_uuid) {
+        service_account_uuid -> Text,
+        project_uuid -> Text,
+        can_write -> Bool,
+    }
+}
+
+table! {
+    sm_access_tokens (uuid) {
+        uuid -> Text,
+        service_account_uuid -> Text,
+        name -> Text,
+        client_secret_hash -> Text,
+        encrypted_payload -> Text,
+        key -> Text,
+        expires_at -> Nullable<Timestamp>,
+        created_at -> Timestamp,
+    }
+}
+
 joinable!(archives -> users (user_uuid));
 joinable!(archives -> ciphers (cipher_uuid));
 joinable!(attachments -> ciphers (cipher_uuid));
@@ -478,4 +565,11 @@ allow_tables_to_appear_in_same_query!(
     auth_requests,
     user_signature_key_pairs,
     webauthn_credentials,
+    sm_projects,
+    sm_secrets,
+    sm_secret_links,
+    sm_secret_versions,
+    sm_service_accounts,
+    sm_access_policies,
+    sm_access_tokens,
 );

@@ -615,7 +615,7 @@ mod postgresql_migrations {
 /// A throwaway SQLite database with the real schema, for tests that need to run queries.
 #[cfg(all(test, sqlite))]
 pub mod test_db {
-    use super::{DbConn, DbConnManager, sqlite_migrations::MIGRATIONS};
+    use super::{DbConn, DbConnManager, DbConnOptions, DbConnType, sqlite_migrations::MIGRATIONS};
     use diesel::{Connection, connection::SimpleConnection, r2d2::Pool, sqlite::SqliteConnection};
     use diesel_migrations::MigrationHarness;
     use std::sync::{Arc, atomic::AtomicBool};
@@ -625,6 +625,7 @@ pub mod test_db {
         pool: Pool<DbConnManager>,
         // Keep the named in-memory database alive across pooled connections.
         _keeper: SqliteConnection,
+        dir: Option<std::path::PathBuf>,
     }
 
     impl TestDb {
@@ -636,6 +637,29 @@ pub mod test_db {
             Self {
                 pool,
                 _keeper: keeper,
+                dir: None,
+            }
+        }
+
+        /// In a file and with the settings of a real one, for tests which write over two connections at the same time.
+        /// There they wait for each other, while the shared cache of the in-memory database refuses one of them at once.
+        pub fn on_disk() -> Self {
+            let dir = std::env::temp_dir().join(format!("vaultwarden-test-{}", crate::util::get_uuid()));
+            std::fs::create_dir(&dir).unwrap();
+            let url = format!("sqlite://{}", dir.join("db.sqlite3").display());
+            super::sqlite_migrations::run_migrations(&url).unwrap();
+            let options = DbConnOptions {
+                init_stmts: DbConnType::Sqlite.default_init_stmts(),
+            };
+            let pool = Pool::builder()
+                .max_size(2)
+                .connection_customizer(Box::new(options))
+                .build(DbConnManager::new(&url))
+                .unwrap();
+            Self {
+                pool,
+                _keeper: SqliteConnection::establish(&url).unwrap(),
+                dir: Some(dir),
             }
         }
 
@@ -645,6 +669,14 @@ pub mod test_db {
                 permit: None,
                 transaction_open: AtomicBool::new(false),
                 deferred_revisions: std::sync::Mutex::default(),
+            }
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.dir {
+                drop(std::fs::remove_dir_all(dir));
             }
         }
     }

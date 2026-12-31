@@ -25,14 +25,15 @@ use crate::{
         push::register_push_device,
     },
     auth,
-    auth::{AuthMethod, ClientHeaders, ClientIp, Secure, generate_organization_api_key_login_claims},
+    auth::{AuthMethod, ClientHeaders, ClientIp, Secure, SmLoginJwtClaims, generate_organization_api_key_login_claims},
     crypto,
     db::{
         DbConn,
         models::{
             AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCCodeResponseError,
-            OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete,
-            TwoFactorType, User, UserId,
+            OrganizationApiKey, OrganizationId, SendId, SmAccessToken, SmAccessTokenId, SmServiceAccount, SsoAuth,
+            SsoUser, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId, sm_is_supported,
+            sm_unsupported_error,
         },
     },
     error::MapResult,
@@ -787,6 +788,7 @@ async fn api_key_login(
             user_api_key_login(data, user_id, conn, client_header).await
         }
         Some(scope) if scope == &AuthMethod::OrgApiKey.scope() => organization_api_key_login(data, conn, ip).await,
+        Some(scope) if scope == &AuthMethod::MachineAccount.scope() => machine_account_login(data, conn, ip).await,
         _ => err!("Scope not supported"),
     }
 }
@@ -908,6 +910,42 @@ async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &Clien
         "expires_in": 3600,
         "token_type": "Bearer",
         "scope": AuthMethod::OrgApiKey.scope(),
+    })))
+}
+
+/// Logs in a machine account with one of its access tokens. The answer carries the organization key, wrapped by a key
+/// which only the holder of the token can derive.
+async fn machine_account_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+    if !sm_is_supported() {
+        return Err(sm_unsupported_error());
+    }
+    // The answer is the same for every failure, so it doesn't tell which tokens exist
+    let Ok(token_id) = uuid::Uuid::parse_str(data.client_id.as_ref().unwrap()) else {
+        err!("Invalid access token", format!("Malformed client_id. IP: {}.", ip.ip))
+    };
+    let token_id: SmAccessTokenId = token_id.to_string().into();
+    let Some(token) = SmAccessToken::find_by_uuid(&token_id, conn).await else {
+        err!("Invalid access token", format!("Unknown client_id. IP: {}.", ip.ip))
+    };
+    if !token.check_client_secret(data.client_secret.as_ref().unwrap()) {
+        err!("Invalid access token", format!("Incorrect client_secret. IP: {}. Token: {token_id}.", ip.ip))
+    }
+    if token.is_expired() {
+        err!("Invalid access token", format!("Expired. IP: {}. Token: {token_id}.", ip.ip))
+    }
+    let Some(account) = SmServiceAccount::find_by_uuid(&token.service_account_uuid, conn).await else {
+        err!("Invalid access token", format!("No machine account. IP: {}. Token: {token_id}.", ip.ip))
+    };
+
+    let claims = SmLoginJwtClaims::new(&token, account.org_uuid);
+    info!("Machine account {} logged in successfully. IP: {}", account.uuid, ip.ip);
+
+    Ok(Json(json!({
+        "access_token": auth::encode_jwt(&claims),
+        "expires_in": claims.exp - claims.nbf,
+        "token_type": "Bearer",
+        "scope": AuthMethod::MachineAccount.scope(),
+        "encrypted_payload": token.encrypted_payload,
     })))
 }
 

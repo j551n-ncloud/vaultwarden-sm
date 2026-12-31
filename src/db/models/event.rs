@@ -1,4 +1,4 @@
-use chrono::{NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use diesel::{
     prelude::*,
     sql_types::{Nullable, Timestamp},
@@ -15,7 +15,10 @@ use crate::{
     error::MapResult,
 };
 
-use super::{CipherId, CollectionId, GroupId, MembershipId, OrgPolicyId, OrganizationId, SendId, UserId};
+use super::{
+    CipherId, CollectionId, GroupId, MembershipId, OrgPolicyId, OrganizationId, SendId, SmProjectId, SmSecretId,
+    SmServiceAccountId, UserId,
+};
 
 // https://bitwarden.com/help/event-logs/
 
@@ -45,6 +48,10 @@ pub struct Event {
     pub provider_user_uuid: Option<String>,
     pub provider_org_uuid: Option<String>,
     pub send_uuid: Option<SendId>,
+    pub secret_uuid: Option<SmSecretId>,
+    pub project_uuid: Option<SmProjectId>,
+    /// The machine account which acted, or the one an Owner or Admin managed, then with `act_user_uuid`
+    pub service_account_uuid: Option<SmServiceAccountId>,
 }
 
 // Upstream enum: https://github.com/bitwarden/server/blob/v2026.6.2/src/Core/Dirt/Enums/EventType.cs
@@ -149,7 +156,28 @@ pub enum EventType {
     // OrganizationDomainVerified = 2002, // Not supported
     // OrganizationDomainNotVerified = 2003, // Not supported
 
-    // SecretRetrieved = 2100, // Not supported
+    // Secrets Manager
+    SecretRetrieved = 2100,
+    SecretCreated = 2101,
+    SecretEdited = 2102,
+    SecretDeleted = 2103, // Moved to the trash
+    SecretPermanentlyDeleted = 2104,
+    SecretRestored = 2105,
+    // ProjectRetrieved = 2200, // Not supported
+    ProjectCreated = 2201,
+    ProjectEdited = 2202,
+    ProjectDeleted = 2203,
+    // ServiceAccountUserAdded = 2300, // Not supported
+    // ServiceAccountUserRemoved = 2301, // Not supported
+    // ServiceAccountGroupAdded = 2302, // Not supported
+    // ServiceAccountGroupRemoved = 2303, // Not supported
+    ServiceAccountCreated = 2304,
+    ServiceAccountDeleted = 2305,
+    // Ours, upstream has no events for these. At the end of the range, away from the numbers it may still use
+    ServiceAccountTokenCreated = 2490,
+    ServiceAccountTokenRevoked = 2491,
+    ServiceAccountAccessChanged = 2492,
+    ServiceAccountRenamed = 2493,
 
     // Send
     SendCreatedText = 2500,
@@ -170,6 +198,30 @@ pub enum EventType {
     // SendEditedItem = 2515, // Not supported
     // SendDeletedItem = 2516, // Not supported
     // SendAccessedItem = 2517, // Not supported
+}
+
+/// The last event of a page. The date alone isn't enough to go on from there, several events can have the same one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventPosition {
+    date: NaiveDateTime,
+    uuid: EventId,
+}
+
+impl EventPosition {
+    /// With the date as precise as it is stored, which the clients don't get to see.
+    pub fn to_token(&self) -> String {
+        let date = self.date.and_utc();
+        format!("{}.{:09}_{}", date.timestamp(), date.timestamp_subsec_nanos(), self.uuid.0)
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        let (date, uuid) = token.split_once('_')?;
+        let (seconds, nanoseconds) = date.split_once('.')?;
+        Some(Self {
+            date: DateTime::from_timestamp(seconds.parse().ok()?, nanoseconds.parse().ok()?)?.naive_utc(),
+            uuid: EventId(uuid::Uuid::try_parse(uuid).ok()?.to_string()),
+        })
+    }
 }
 
 /// Local methods
@@ -194,6 +246,9 @@ impl Event {
             provider_user_uuid: None,
             provider_org_uuid: None,
             send_uuid: None,
+            secret_uuid: None,
+            project_uuid: None,
+            service_account_uuid: None,
         }
     }
 
@@ -217,6 +272,11 @@ impl Event {
             "providerUserId": self.provider_user_uuid,
             "providerOrganizationId": self.provider_org_uuid,
             "sendId": self.send_uuid,
+            "secretId": self.secret_uuid,
+            "projectId": self.project_uuid,
+            "serviceAccountId": self.service_account_uuid,
+            // The web vault reads the machine account an event is about from here, `serviceAccountId` is the one that acts
+            "grantedServiceAccountId": self.service_account_uuid.as_ref().filter(|_| self.act_user_uuid.is_some()),
             // "installationId": null, // Not supported
         })
     }
@@ -417,6 +477,73 @@ impl Event {
         .await
     }
 
+    /// A page of the Secrets Manager events of the organization, the newest first and up to `end` included. Also returns
+    /// where the next page goes on, if there are more.
+    pub async fn find_secrets_manager_by_org(
+        org_uuid: &OrganizationId,
+        start: &NaiveDateTime,
+        end: &NaiveDateTime,
+        after: Option<EventPosition>,
+        page_size: usize,
+        conn: &DbConn,
+    ) -> (Vec<Self>, Option<EventPosition>) {
+        let mut events: Vec<Self> = conn
+            .run(move |conn| {
+                let events = event::table
+                    .filter(event::org_uuid.eq(org_uuid))
+                    .filter(event::event_type.ge(EventType::SecretRetrieved as i32))
+                    .filter(event::event_type.lt(EventType::SendCreatedText as i32))
+                    .filter(event::event_date.ge(start))
+                    .filter(event::event_date.le(end))
+                    .order_by((event::event_date.desc(), event::uuid.desc()))
+                    // One more than asked for tells whether there is another page
+                    .limit(i64::try_from(page_size).unwrap_or(i64::MAX).saturating_add(1));
+                match after {
+                    Some(EventPosition {
+                        date,
+                        uuid,
+                    }) => events
+                        .filter(event::event_date.lt(date).or(event::event_date.eq(date).and(event::uuid.lt(uuid))))
+                        .load(conn),
+                    None => events.load(conn),
+                }
+                .expect("Error filtering events")
+            })
+            .await;
+        let has_more = events.len() > page_size;
+        events.truncate(page_size);
+        let next = events.last().filter(|_| has_more).map(|last| EventPosition {
+            date: last.event_date,
+            uuid: last.uuid.clone(),
+        });
+        (events, next)
+    }
+
+    pub async fn find_by_org_and_service_account(
+        org_uuid: &OrganizationId,
+        service_account_uuid: &SmServiceAccountId,
+        start: &NaiveDateTime,
+        end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
+        conn: &DbConn,
+    ) -> Vec<Self> {
+        conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
+            event::table
+                .filter(event::service_account_uuid.eq(service_account_uuid))
+                .filter(event::org_uuid.eq(org_uuid))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
+                .order_by(event::event_date.desc())
+                .limit(Self::PAGE_SIZE)
+                .load::<Self>(conn)
+                .expect("Error filtering events")
+        })
+        .await
+    }
+
     pub async fn clean_events(conn: &DbConn) -> EmptyResult {
         let Some(days_to_retain) = CONFIG.events_days_retain().filter(|&d| d != 0) else {
             return Ok(());
@@ -440,3 +567,56 @@ impl Event {
 
 #[derive(Clone, Debug, DieselNewType, FromForm, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventId(String);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_positions_are_exact_and_others_are_refused() {
+        // More precise than what the clients get to see
+        let position = EventPosition {
+            date: DateTime::from_timestamp(1_798_682_016, 1_234_567).unwrap().naive_utc(),
+            uuid: EventId(crate::util::get_uuid()),
+        };
+        let token = position.to_token();
+        assert_eq!(token, format!("1798682016.001234567_{}", position.uuid.0));
+        assert_eq!(EventPosition::from_token(&token), Some(position.clone()));
+
+        let uuid = &position.uuid.0;
+        for broken in [
+            "",
+            "_",
+            "2026-12-31T00:00:00.000000Z",
+            "1798682016.001234567",
+            "1798682016.001234567_",
+            "1798682016.001234567_x",
+            &format!("1798682016_{uuid}"),
+            &format!("x.001234567_{uuid}"),
+            &format!("1798682016.9999999999_{uuid}"),
+            &format!("99999999999999999.001234567_{uuid}"),
+            &format!("{token}x"),
+        ] {
+            assert_eq!(EventPosition::from_token(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_machine_account_acts_or_is_managed() {
+        let account = SmServiceAccountId::from("account".to_owned());
+        let mut event = Event::new(EventType::SecretRetrieved as i32, None);
+        assert_eq!(event.to_json()["serviceAccountId"], Value::Null);
+        assert_eq!(event.to_json()["grantedServiceAccountId"], Value::Null);
+
+        // It acts itself
+        event.service_account_uuid = Some(account);
+        assert_eq!(event.to_json()["serviceAccountId"], "account");
+        assert_eq!(event.to_json()["grantedServiceAccountId"], Value::Null);
+
+        // A person manages it
+        event.act_user_uuid = Some("user".to_owned().into());
+        assert_eq!(event.to_json()["actingUserId"], "user");
+        assert_eq!(event.to_json()["serviceAccountId"], "account");
+        assert_eq!(event.to_json()["grantedServiceAccountId"], "account");
+    }
+}
