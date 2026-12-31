@@ -174,7 +174,7 @@ async fn get_user_events(
     })))
 }
 
-pub(super) fn get_continuation_token(events_json: &[Value]) -> Option<&str> {
+fn get_continuation_token(events_json: &[Value]) -> Option<&str> {
     // When the length of the vec equals the max page_size there probably is more data
     // When it is less, then all events are loaded.
     #[expect(clippy::cast_possible_truncation, reason = "PAGE_SIZE fits within usize")]
@@ -454,8 +454,19 @@ pub async fn log_sm_event(
     headers: &SmHeaders,
     conn: &DbConn,
 ) {
+    try_log_sm_event(event_type, target, org_id, headers, conn).await.unwrap_or(());
+}
+
+/// The same, for what must not happen without its event. Without an event log there is nothing which can fail.
+pub async fn try_log_sm_event(
+    event_type: EventType,
+    target: SmEventTarget<'_>,
+    org_id: &OrganizationId,
+    headers: &SmHeaders,
+    conn: &DbConn,
+) -> EmptyResult {
     if !CONFIG.org_events_enabled() {
-        return;
+        return Ok(());
     }
     let mut event = Event::new(event_type as i32, None);
     // A machine account can't manage machine accounts, so this never overwrites the acting one below
@@ -478,7 +489,7 @@ pub async fn log_sm_event(
     event.org_uuid = Some(org_id.clone());
     event.device_type = headers.device_type;
     event.ip_address = Some(headers.ip.ip.to_string());
-    event.save(conn).await.unwrap_or(());
+    event.save(conn).await
 }
 
 pub async fn event_cleanup_job(pool: DbPool) {

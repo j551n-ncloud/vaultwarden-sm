@@ -519,31 +519,6 @@ impl Event {
         (events, next)
     }
 
-    pub async fn find_by_org_and_service_account(
-        org_uuid: &OrganizationId,
-        service_account_uuid: &SmServiceAccountId,
-        start: &NaiveDateTime,
-        end: &NaiveDateTime,
-        before: Option<NaiveDateTime>,
-        conn: &DbConn,
-    ) -> Vec<Self> {
-        conn.run(move |conn| {
-            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
-            let before = before.into_sql::<Nullable<Timestamp>>();
-            event::table
-                .filter(event::service_account_uuid.eq(service_account_uuid))
-                .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.ge(start))
-                .filter(before.is_not_null().or(event::event_date.le(end)))
-                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
-                .order_by(event::event_date.desc())
-                .limit(Self::PAGE_SIZE)
-                .load::<Self>(conn)
-                .expect("Error filtering events")
-        })
-        .await
-    }
-
     pub async fn clean_events(conn: &DbConn) -> EmptyResult {
         let Some(days_to_retain) = CONFIG.events_days_retain().filter(|&d| d != 0) else {
             return Ok(());

@@ -114,6 +114,8 @@ pub struct SmSecret {
     pub deleted_at: Option<NaiveDateTime>,
     /// Whether a person took the value from the connected vault entry
     pub from_vault: bool,
+    /// When the value runs out, encrypted by the client which wrote it
+    pub expiry_date: Option<String>,
 }
 
 /// A secret without its value and note, for lists.
@@ -126,6 +128,7 @@ pub struct SmSecretInfo {
     pub key: String,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
+    pub expiry_date: Option<String>,
 }
 
 /// What to change about a secret. `None` leaves it as it is stored, so that two clients which change different things
@@ -135,6 +138,8 @@ pub struct SmSecretChange {
     pub project: SmProjectChange,
     pub key: Option<String>,
     pub value: Option<String>,
+    /// Of the `value`. Without one a new value has none, the old date was about the old value.
+    pub expiry_date: Option<String>,
     pub note: Option<String>,
     /// The `updated_at` of what the client has. The change is refused if there is a newer one.
     pub last_known_revision: Option<NaiveDateTime>,
@@ -189,6 +194,7 @@ pub struct SmSecretVersion {
     pub editor_member_uuid: Option<MembershipId>,
     /// Like for the secret
     pub from_vault: bool,
+    pub expiry_date: Option<String>,
 }
 
 /// Who changed a secret, for its versions.
@@ -484,6 +490,7 @@ impl SmSecretInfo {
             "key": self.key,
             "creationDate": format_date(&self.created_at),
             "revisionDate": format_date(&self.updated_at),
+            "expiryDate": self.expiry_date,
             "projects": projects,
             "read": access.read,
             "write": access.write,
@@ -545,9 +552,11 @@ impl SmSecret {
             updated_at: now,
             deleted_at: None,
             from_vault: false,
+            expiry_date: None,
         }
     }
 
+    /// Without the value and the note, they only leave the server together with an event.
     pub fn to_json(&self, project: Option<&SmProject>, access: SmAccess) -> Value {
         let info = SmSecretInfo {
             uuid: self.uuid.clone(),
@@ -556,10 +565,9 @@ impl SmSecret {
             key: self.key.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
+            expiry_date: self.expiry_date.clone(),
         };
         let mut json = info.to_json(project, access);
-        json["value"] = Value::String(self.value.clone());
-        json["note"] = Value::String(self.note.clone());
         json["object"] = Value::String("secret".to_owned());
         json
     }
@@ -673,7 +681,6 @@ impl SmSecret {
                     if let Some(key) = change.key {
                         secret.key = key;
                     }
-                    let has_value = change.value.is_some();
                     if let Some(value) = change.value {
                         secret.from_vault = if value == stored.value {
                             stored.from_vault || new_link.is_some()
@@ -681,6 +688,7 @@ impl SmSecret {
                             change.from_vault || new_link.is_some()
                         };
                         secret.value = value;
+                        secret.expiry_date = change.expiry_date;
                     }
                     if let Some(note) = change.note {
                         secret.note = note;
@@ -694,13 +702,14 @@ impl SmSecret {
                         link.store(conn)?;
                     } else if disconnect {
                         is_link_changed = SmSecretLink::delete(&secret.uuid, conn)?;
-                    } else if let Some(connection) = connection {
-                        if let (true, Some(account), Some(password)) =
-                            (has_value, &editor.service_account_uuid, change.vault_password)
-                        {
+                    } else if let Some(connection) = connection
+                        && secret.value != stored.value
+                    {
+                        // Never without a new value: that is what makes the version and the event
+                        if let (Some(account), Some(password)) = (&editor.service_account_uuid, change.vault_password) {
                             changed_entry = connection.change_vault(&secret.org_uuid, account, password, conn)?;
                         }
-                        if changed_entry.is_none() && secret.value != stored.value {
+                        if changed_entry.is_none() {
                             connection.store_secret_change(now, &editor, conn)?;
                         }
                     }
@@ -720,6 +729,7 @@ impl SmSecret {
                             sm_secrets::note.eq(&secret.note),
                             sm_secrets::updated_at.eq(secret.updated_at),
                             sm_secrets::from_vault.eq(secret.from_vault),
+                            sm_secrets::expiry_date.eq(&secret.expiry_date),
                         ))
                         .execute(conn)?;
                     Ok(Ok((SmUpdate::Done, secret, changed_entry)))
@@ -799,10 +809,10 @@ impl SmSecret {
     }
 
     /// Deletes the secrets for good, with their versions and connections. Changes nothing unless it is [`SmUpdate::Done`]:
-    /// all of them have to be in the trash of the organization, and with a revision also be the same as then. Otherwise
-    /// a value could get lost which was only added after somebody decided to delete the secret.
+    /// all of them have to be in the trash of the organization, with the revision they had then. Otherwise a value could
+    /// get lost which was only added after somebody decided to delete the secret.
     pub async fn empty_trash(
-        secrets: &HashMap<&SmSecretId, Option<NaiveDateTime>>,
+        secrets: &HashMap<&SmSecretId, NaiveDateTime>,
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> ApiResult<SmUpdate> {
@@ -828,7 +838,7 @@ impl SmSecret {
                 }
                 // As precise as the clients get it
                 let is_changed = |(uuid, updated_at): &(SmSecretId, NaiveDateTime)| {
-                    secrets[uuid].is_some_and(|known| format_date(&known) != format_date(updated_at))
+                    format_date(&secrets[uuid]) != format_date(updated_at)
                 };
                 if stored.iter().any(is_changed) {
                     refused = SmUpdate::Conflict;
@@ -858,6 +868,7 @@ impl SmSecretVersion {
             secret_uuid: secret.uuid.clone(),
             value: replaced.value,
             from_vault: replaced.from_vault,
+            expiry_date: replaced.expiry_date,
             version_date: secret.updated_at,
             editor_service_account_uuid: editor.service_account_uuid,
             editor_member_uuid: editor.member_uuid,
@@ -1764,15 +1775,16 @@ mod tests {
             change_value(&trashed.uuid, "v2", &conn).await;
             let ids = HashSet::from([&trashed.uuid]);
             let trashed_ids = HashSet::from([trashed.uuid.clone()]);
-            let empty =
-                async |ids: &HashSet<&SmSecretId>, org_uuid: &OrganizationId, revision: Option<NaiveDateTime>| {
-                    let secrets = ids.iter().map(|id| (*id, revision)).collect();
-                    SmSecret::empty_trash(&secrets, org_uuid, &conn).await.unwrap()
-                };
+            let empty = async |ids: &HashSet<&SmSecretId>, org_uuid: &OrganizationId, revision: NaiveDateTime| {
+                let secrets = ids.iter().map(|id| (*id, revision)).collect();
+                SmSecret::empty_trash(&secrets, org_uuid, &conn).await.unwrap()
+            };
+            let revision =
+                async || SmSecret::find_by_uuid(&trashed.uuid, &conn).await.map(|secret| secret.updated_at).unwrap();
 
             // It isn't in the trash, so there is nothing to restore or to delete for good
             assert!(!SmSecret::restore(&ids, &own, &conn).await.unwrap());
-            assert_eq!(empty(&ids, &own, None).await, SmUpdate::Gone);
+            assert_eq!(empty(&ids, &own, revision().await).await, SmUpdate::Gone);
             assert!(SmSecret::find_by_uuid(&trashed.uuid, &conn).await.is_some());
 
             let to_trash = std::slice::from_ref(&trashed);
@@ -1788,9 +1800,10 @@ mod tests {
             let with_active = HashSet::from([&trashed.uuid, &active.uuid]);
             let missing = SmSecretId(get_uuid());
             let with_unknown = HashSet::from([&trashed.uuid, &missing]);
+            let revision = SmSecretInfo::find_trashed_by_org(&own, &conn).await[0].updated_at;
             for (ids, org_uuid) in [(&ids, &other), (&with_active, &own), (&with_unknown, &own)] {
                 assert!(!SmSecret::restore(ids, org_uuid, &conn).await.unwrap());
-                assert_eq!(empty(ids, org_uuid, None).await, SmUpdate::Gone);
+                assert_eq!(empty(ids, org_uuid, revision).await, SmUpdate::Gone);
                 assert_eq!(SmSecretInfo::find_trashed_by_org(&own, &conn).await.len(), 1);
                 assert_eq!(versions(&trashed.uuid, &conn).await, ["v"]);
                 assert!(SmSecret::find_by_uuid(&active.uuid, &conn).await.is_some());
@@ -1804,11 +1817,11 @@ mod tests {
             // Neither when it was changed since then, not even in the smallest step
             let revision = SmSecretInfo::find_trashed_by_org(&own, &conn).await[0].updated_at;
             for other in [revision - TimeDelta::microseconds(1), revision + TimeDelta::microseconds(1)] {
-                assert_eq!(empty(&ids, &own, Some(other)).await, SmUpdate::Conflict);
+                assert_eq!(empty(&ids, &own, other).await, SmUpdate::Conflict);
             }
             assert_eq!(SmSecretInfo::find_trashed_by_org(&own, &conn).await.len(), 1);
             assert_eq!(versions(&trashed.uuid, &conn).await, ["v"]);
-            assert_eq!(empty(&ids, &own, Some(revision)).await, SmUpdate::Done);
+            assert_eq!(empty(&ids, &own, revision).await, SmUpdate::Done);
             assert_eq!(SmSecretInfo::find_trashed_by_org(&own, &conn).await.len(), 0);
             assert_eq!(versions(&trashed.uuid, &conn).await, NO_VALUES);
             assert!(SmSecret::find_by_uuid(&active.uuid, &conn).await.is_some());
@@ -1857,6 +1870,42 @@ mod tests {
             assert_eq!(kept.len(), SmSecretVersion::MAX_PER_SECRET);
             assert_eq!((kept[0].as_str(), kept[9].as_str()), ("n10", "n1"));
             assert_eq!(versions(&foreign.uuid, &conn).await, NO_VALUES);
+        });
+    }
+
+    #[test]
+    fn the_expiry_date_belongs_to_the_value() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let own = org("own", &conn).await;
+            let mut loaded = secret(&own, None, &conn).await;
+            let uuid = loaded.uuid.clone();
+            let with_date = |value: &str, date: Option<&str>| SmSecretChange {
+                expiry_date: date.map(str::to_owned),
+                ..new_value(value)
+            };
+            let stored = async || SmSecret::find_by_uuid(&uuid, &conn).await.unwrap().expiry_date;
+            let listed = async || SmSecretInfo::find_by_org(&own, None, &conn).await[0].expiry_date.clone();
+
+            assert_eq!(change(&mut loaded, with_date("first", Some("d1")), &conn).await, SmUpdate::Done);
+            assert_eq!((stored().await.as_deref(), listed().await.as_deref()), (Some("d1"), Some("d1")));
+            // Without a value it stays
+            let renamed = SmSecretChange {
+                key: Some("k2".into()),
+                ..SmSecretChange::default()
+            };
+            assert_eq!(change(&mut loaded, renamed, &conn).await, SmUpdate::Done);
+            assert_eq!(stored().await.as_deref(), Some("d1"));
+            // The old date is not about the new value
+            assert_eq!(change(&mut loaded, new_value("second"), &conn).await, SmUpdate::Done);
+            assert_eq!((stored().await, listed().await), (None, None));
+            // Also the date alone is a change, but no new version
+            assert_eq!(change(&mut loaded, with_date("second", Some("d2")), &conn).await, SmUpdate::Done);
+            assert_eq!(change(&mut loaded, with_date("third", Some("d3")), &conn).await, SmUpdate::Done);
+
+            let versions = SmSecretVersion::find_by_secret(&uuid, &conn).await;
+            let versions: Vec<_> = versions.iter().map(|v| (v.value.as_str(), v.expiry_date.as_deref())).collect();
+            assert_eq!(versions, [("second", Some("d2")), ("first", Some("d1")), ("v", None)]);
         });
     }
 
@@ -2141,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn events_are_listed_per_organization_and_machine_account() {
+    fn only_events_of_the_secrets_manager_are_listed() {
         test_db::run(async |db| {
             let conn = db.conn();
             let (own, other) = (org("own", &conn).await, org("other", &conn).await);
@@ -2180,11 +2229,6 @@ mod tests {
             let (page, next) = Event::find_secrets_manager_by_org(&own, &start, &now, next, 5, &conn).await;
             assert_eq!(types(page), [2491, 2490]);
             assert_eq!(next, None);
-            let of_one = Event::find_by_org_and_service_account(&own, &account, &start, &now, None, &conn).await;
-            assert_eq!(types(of_one), [2102, 2100, 2493, 2492, 2491, 2490]);
-            let before = Some(minutes(2));
-            let next = Event::find_by_org_and_service_account(&own, &account, &start, &now, before, &conn).await;
-            assert_eq!(types(next), [2100, 2493, 2492, 2491, 2490]);
         });
     }
 

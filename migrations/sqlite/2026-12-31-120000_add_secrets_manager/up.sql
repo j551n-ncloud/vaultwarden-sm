@@ -16,7 +16,8 @@ CREATE TABLE sm_secrets (
     created_at    DATETIME NOT NULL,
     updated_at    DATETIME NOT NULL,
     deleted_at    DATETIME,
-    from_vault    BOOLEAN  NOT NULL
+    from_vault    BOOLEAN  NOT NULL,
+    expiry_date   TEXT
 );
 
 -- Connects a secret to one value of a vault entry. The known dates are those of the entry at the last sync.
@@ -30,7 +31,9 @@ CREATE TABLE sm_secret_links (
     known_password_date                    DATETIME,
     secret_changed_at                      DATETIME,
     secret_changed_by_service_account_uuid TEXT,
-    secret_changed_by_member_uuid          TEXT
+    secret_changed_by_member_uuid          TEXT,
+    field_position                         INTEGER,
+    known_fields                           TEXT
 );
 
 CREATE TABLE sm_service_accounts (
@@ -68,7 +71,8 @@ CREATE TABLE sm_secret_versions (
     version_date                DATETIME NOT NULL,
     editor_service_account_uuid TEXT,
     editor_member_uuid          TEXT,
-    from_vault                  BOOLEAN  NOT NULL
+    from_vault                  BOOLEAN  NOT NULL,
+    expiry_date                 TEXT
 );
 
 CREATE INDEX sm_projects_org_uuid ON sm_projects (org_uuid);

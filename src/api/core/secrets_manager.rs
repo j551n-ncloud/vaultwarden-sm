@@ -18,7 +18,7 @@ use rocket::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use super::events::{SmEventTarget, get_continuation_token, log_sm_event};
+use super::events::{SmEventTarget, log_sm_event, try_log_sm_event};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
@@ -69,7 +69,6 @@ fn routes_with(supported: bool) -> Vec<Route> {
         post_access_token,
         revoke_access_tokens,
         get_sm_events,
-        get_service_account_events,
     ];
     if !supported {
         for route in &mut routes {
@@ -243,7 +242,7 @@ fn add_connection(
     org_id: &OrganizationId,
     connection: Option<&SmConnection>,
 ) {
-    let status = connection.map(|connection| connection.status(org_id));
+    let status = connection.and_then(|connection| connection.status(org_id));
     json["outdated"] = Value::Bool(status.as_ref().is_some_and(SmLinkStatus::is_outdated));
     json["link"] = Value::Null;
     match principal {
@@ -254,7 +253,7 @@ fn add_connection(
         }
         SmPrincipal::Machine {
             ..
-        } => json["connected"] = Value::Bool(connection.is_some()),
+        } => json["connected"] = Value::Bool(status.is_some()),
     }
 }
 
@@ -339,11 +338,14 @@ async fn get_secret(secret_id: SmSecretId, headers: SmHeaders, conn: DbConn) -> 
     if !access.read {
         not_found!("No access to the secret")
     }
-    log_secret_event(EventType::SecretRetrieved, &secret.uuid, &secret.org_uuid, &headers, &conn).await;
+    log_secret_read(&secret, &headers, &conn).await?;
 
     let mut json = secret_json(&headers.principal, &secret, access, connection.as_ref(), &conn).await;
+    json["value"] = Value::String(secret.value);
+    json["note"] = Value::String(secret.note);
     if matches!(headers.principal, SmPrincipal::Machine { .. }) {
-        let entry = connection.and_then(|connection| connection.status(&secret.org_uuid).vault_entry);
+        let status = connection.and_then(|connection| connection.status(&secret.org_uuid));
+        let entry = status.and_then(|status| status.vault_entry);
         json["vaultEntry"] = match entry {
             Some(entry) => entry.to_json(access.write && headers.principal.may_change_vault(&conn).await),
             None => Value::Null,
@@ -371,7 +373,8 @@ async fn secret_json(
     json
 }
 
-/// The secret as it is after a change. A machine account also gets to know whether that changed the vault entry too.
+/// The secret as it is after a change, without its value. A machine account also gets to know whether that changed the
+/// vault entry too.
 async fn changed_secret_json(
     principal: &SmPrincipal,
     secret: &SmSecret,
@@ -408,14 +411,18 @@ struct LinkData {
     cipher_id: CipherId,
     field: SmLinkField,
     field_name: Option<String>,
+    /// Of a custom field in the `fields` of the cipher as the server sent it, missing if it isn't there anymore
+    field_position: Option<i64>,
     /// The `revisionDate` of the cipher which the person has seen
     cipher_revision_date: String,
     kept_different: Option<bool>,
 }
 
-/// Only for persons, and only to an entry whose password they can see themselves.
+/// Only for persons, and only to an entry whose password they can see themselves. It has to be their own or one of the
+/// organization of the secret.
 async fn check_link(
     link: LinkInput,
+    org_id: &OrganizationId,
     has_value: bool,
     principal: &SmPrincipal,
     conn: &DbConn,
@@ -440,6 +447,9 @@ async fn check_link(
         (_, Some(_)) => err!("The field FieldName is only for a custom field"),
         (_, None) => {}
     }
+    if data.field != SmLinkField::Custom && data.field_position.is_some() {
+        err!("The field FieldPosition is only for a custom field")
+    }
     let kept_different = data.kept_different.unwrap_or(false);
     if kept_different && has_value {
         err!("Both sides can't stay different with a new value")
@@ -456,6 +466,9 @@ async fn check_link(
     if cipher.deleted_at.is_some() {
         not_found!("The cipher is in the trash")
     }
+    if cipher.organization_uuid.as_ref().is_some_and(|cipher_org| cipher_org != org_id) {
+        err!("A secret can't be connected to an entry of another organization")
+    }
     if !data.field.exists_in(cipher.atype) {
         err!("An entry of this type doesn't have the field")
     }
@@ -463,6 +476,7 @@ async fn check_link(
         cipher_uuid: cipher.uuid,
         field: data.field,
         field_name: data.field_name,
+        field_position: data.field_position,
         cipher_revision,
         kept_different,
     }))
@@ -505,6 +519,8 @@ struct SecretData {
     key: String,
     value: String,
     note: String,
+    /// Ours, of the value
+    expiry_date: Option<String>,
     project_ids: Option<Vec<SmProjectId>>,
     /// Ours, like the ones for an update
     #[serde(default)]
@@ -513,6 +529,8 @@ struct SecretData {
 }
 
 const MAX_VALUE_LEN: usize = 35_000;
+/// A date as text is short
+const MAX_EXPIRY_DATE_LEN: usize = 200;
 
 /// The project a secret is to be in, if any. The caller must have write access there.
 async fn target_project(
@@ -547,6 +565,17 @@ async fn log_secret_event(
     log_sm_event(event_type, SmEventTarget::Secret(id), org_id, headers, conn).await;
 }
 
+/// For the requests which hand out values. If the event can't be saved, for example while the database is locked for
+/// too long, they fail: the event log has to tell about every value which left the server.
+async fn log_secret_read(secret: &SmSecret, headers: &SmHeaders, conn: &DbConn) -> EmptyResult {
+    let target = SmEventTarget::Secret(&secret.uuid);
+    if let Err(error) = try_log_sm_event(EventType::SecretRetrieved, target, &secret.org_uuid, headers, conn).await {
+        let log = format!("The event of a read can't be saved, so nothing is handed out: {error:#?}");
+        err_code!("The event log can't be written right now. Try again.", log, 503)
+    }
+    Ok(())
+}
+
 #[post("/organizations/<org_id>/secrets", data = "<data>")]
 async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: SmHeaders, conn: DbConn) -> JsonResult {
     let data = data.into_inner();
@@ -554,17 +583,21 @@ async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: Sm
     check_encrypted(&data.key, 1000, "Key")?;
     check_encrypted(&data.value, MAX_VALUE_LEN, "Value")?;
     check_encrypted(&data.note, 10_000, "Note")?;
+    if let Some(date) = &data.expiry_date {
+        check_encrypted(date, MAX_EXPIRY_DATE_LEN, "ExpiryDate")?;
+    }
 
     if data.vault_password.is_some() {
         err!("A new secret isn't connected to a vault entry yet")
     }
-    let link = match check_link(data.link, true, &headers.principal, &conn).await? {
+    let link = match check_link(data.link, &org_id, true, &headers.principal, &conn).await? {
         SmLinkChange::Sync(link) => Some(link),
         SmLinkChange::Keep | SmLinkChange::Disconnect => None,
     };
 
     let mut secret = SmSecret::new(org_id, project_id, data.key, data.value, data.note);
     secret.from_vault = link.is_some();
+    secret.expiry_date = data.expiry_date;
     check_update(&secret.insert(link, &conn).await?)?;
     log_secret_event(EventType::SecretCreated, &secret.uuid, &secret.org_uuid, &headers, &conn).await;
     Ok(changed_secret_json(&headers.principal, &secret, access, false, &conn).await)
@@ -580,6 +613,8 @@ struct SecretUpdateData {
     value: Option<String>,
     note: Option<String>,
     project_ids: Option<Vec<SmProjectId>>,
+    /// Ours, only together with a `value`
+    expiry_date: Option<String>,
     /// The `revisionDate` the change is based on, exactly as the server sent it
     last_known_revision_date: Option<String>,
     /// Ours, only for persons
@@ -616,21 +651,28 @@ async fn put_secret(
         project = SmProjectChange::MoveTo(target);
         access = target_access;
     }
-    for (value, max_len, field) in
-        [(&data.key, 1000, "Key"), (&data.value, MAX_VALUE_LEN, "Value"), (&data.note, 10_000, "Note")]
-    {
+    if data.expiry_date.is_some() && data.value.is_none() {
+        err!("The expiry date can only be set together with the value")
+    }
+    for (value, max_len, field) in [
+        (&data.key, 1000, "Key"),
+        (&data.value, MAX_VALUE_LEN, "Value"),
+        (&data.note, 10_000, "Note"),
+        (&data.expiry_date, MAX_EXPIRY_DATE_LEN, "ExpiryDate"),
+    ] {
         if let Some(value) = value {
             check_encrypted(value, max_len, field)?;
         }
     }
     let last_known_revision = parse_last_known_revision(data.last_known_revision_date.as_deref())?;
     let vault_password = check_vault_password(data.vault_password, data.value.is_some(), &headers.principal)?;
-    let link = check_link(data.link, data.value.is_some(), &headers.principal, &conn).await?;
+    let link = check_link(data.link, &secret.org_uuid, data.value.is_some(), &headers.principal, &conn).await?;
 
     let change = SmSecretChange {
         project,
         key: data.key,
         value: data.value,
+        expiry_date: data.expiry_date,
         note: data.note,
         last_known_revision,
         link,
@@ -733,16 +775,12 @@ async fn restore_secrets(
     Ok(())
 }
 
-/// Bitwarden only knows the id. With the revision, a secret which was changed since then isn't deleted.
+/// With the revision that was shown, so that a secret which was changed since then isn't deleted.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum TrashedSecret {
-    Id(SmSecretId),
-    #[serde(rename_all = "camelCase")]
-    Seen {
-        id: SmSecretId,
-        revision_date: String,
-    },
+#[serde(rename_all = "camelCase")]
+struct TrashedSecret {
+    id: SmSecretId,
+    revision_date: String,
 }
 
 /// Deletes for good, with the versions, but only what is in the trash.
@@ -758,13 +796,7 @@ async fn empty_trash(
     check_count(secrets.len())?;
     let mut revisions = HashMap::new();
     for secret in secrets.iter() {
-        match secret {
-            TrashedSecret::Id(id) => revisions.insert(id, None),
-            TrashedSecret::Seen {
-                id,
-                revision_date,
-            } => revisions.insert(id, Some(parse_date(revision_date).map_res("Invalid revisionDate")?)),
-        };
+        revisions.insert(&secret.id, parse_date(&secret.revision_date).map_res("Invalid revisionDate")?);
     }
     match SmSecret::empty_trash(&revisions, &org_id, &conn).await? {
         SmUpdate::Done => {}
@@ -790,7 +822,7 @@ async fn get_secret_versions(secret_id: SmSecretId, headers: SmHeaders, conn: Db
     }
     let versions = SmSecretVersion::find_by_secret(&secret.uuid, &conn).await;
     // It hands out values, like getting the secret itself
-    log_secret_event(EventType::SecretRetrieved, &secret.uuid, &secret.org_uuid, &headers, &conn).await;
+    log_secret_read(&secret, &headers, &conn).await?;
     let is_person = matches!(headers.principal, SmPrincipal::User(_));
     let versions: Vec<Value> = versions
         .iter()
@@ -838,6 +870,7 @@ async fn restore_secret_version(
 
     let change = SmSecretChange {
         value: Some(version.value),
+        expiry_date: version.expiry_date,
         from_vault: version.from_vault,
         last_known_revision: parse_last_known_revision(data.last_known_revision_date.as_deref())?,
         vault_password: check_vault_password(data.vault_password, true, &headers.principal)?,
@@ -1143,37 +1176,6 @@ async fn get_sm_events(org_id: OrganizationId, range: SmEventRange, headers: Hea
     })))
 }
 
-/// What the machine account did, and how Owners and Admins managed it. In pages, like upstream.
-#[get("/sm/events/service-accounts/<account_id>?<range..>")]
-async fn get_service_account_events(
-    account_id: SmServiceAccountId,
-    range: SmEventRange,
-    headers: Headers,
-    conn: DbConn,
-) -> JsonResult {
-    let headers = SmHeaders::from(headers);
-    let account = managed_account(&account_id, &headers, &conn).await?;
-    let (start, end) = range.dates()?;
-    let before = match &range.continuation_token {
-        Some(token) => Some(parse_date(token).map_res("Invalid continuation token")?),
-        None => None,
-    };
-    let events: Vec<Value> = if CONFIG.org_events_enabled() {
-        Event::find_by_org_and_service_account(&account.org_uuid, &account.uuid, &start, &end, before, &conn)
-            .await
-            .iter()
-            .map(Event::to_json)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(Json(json!({
-        "data": events,
-        "object": "list",
-        "continuationToken": get_continuation_token(&events),
-    })))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,8 +1308,8 @@ mod tests {
             assert!(restore(Some(json!("yesterday"))).await.unwrap_err().message().contains("lastKnownRevisionDate"));
             assert_eq!(value().await, encrypted("third"));
 
-            let restored = restore(Some(current)).await.unwrap().0;
-            assert_eq!(restored["value"], encrypted("first"));
+            restore(Some(current)).await.unwrap();
+            assert_eq!(value().await, encrypted("first"));
             // The CLI doesn't send it
             for known in [None, Some(Value::Null)] {
                 put(json!({"value": encrypted("other")})).await;
@@ -1389,7 +1391,7 @@ mod tests {
     #[test]
     fn every_endpoint_tells_when_the_database_is_not_supported() {
         let routes = routes_with(false);
-        assert_eq!(routes.len(), 26);
+        assert_eq!(routes.len(), 25);
         let requests: Vec<_> = routes.iter().map(|r| (r.method, r.uri.path().replace(['<', '>'], ""))).collect();
         let client = rocket::local::blocking::Client::untracked(rocket_with_notify().mount("/", routes)).unwrap();
         for (method, path) in requests {
@@ -1420,6 +1422,136 @@ mod tests {
             "field": "password",
             "cipherRevisionDate": crate::util::format_date(&cipher.updated_at),
         })
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn the_expiry_date_is_only_set_with_a_value() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let rocket = rocket_with_notify();
+            let nt = rocket::State::get(&rocket).unwrap();
+            let org = test_db::organization(&conn).await.uuid;
+            let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
+            let post = async |date: Value| {
+                let body = json!({
+                    "key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"), "expiryDate": date,
+                });
+                let data = Json(serde_json::from_value(body).unwrap());
+                post_secret(org.clone(), data, headers(&owner, &conn).await.into(), db.conn()).await
+            };
+            let too_long = format!("2.{}|{}|{}", "A".repeat(22) + "==", "A".repeat(200), "A".repeat(43) + "=");
+            // Only its length is wrong
+            assert!(is_valid_symmetric_encrypted_string(&too_long));
+            let invalid = [json!("2026-12-31T00:00:00Z"), json!(""), json!(too_long)];
+            for date in &invalid {
+                assert!(post(date.clone()).await.unwrap_err().message().contains("ExpiryDate"));
+            }
+            assert_eq!(post(Value::Null).await.unwrap().0["expiryDate"], Value::Null);
+            let created = post(json!(encrypted("first"))).await.unwrap().0;
+            assert_eq!(created["expiryDate"], encrypted("first"));
+
+            let id: SmSecretId = serde_json::from_value(created["id"].clone()).unwrap();
+            let put = async |body: Value| {
+                let data = Json(serde_json::from_value(body).unwrap());
+                put_secret(id.clone(), data, headers(&owner, &conn).await.into(), db.conn(), nt).await
+            };
+            let error = put(json!({"expiryDate": encrypted("alone")})).await.unwrap_err();
+            assert!(error.message().contains("together with the value"));
+            for date in &invalid {
+                let error = put(json!({"value": encrypted("x"), "expiryDate": date})).await.unwrap_err();
+                assert!(error.message().contains("ExpiryDate"));
+            }
+            assert_eq!(put(json!({"note": encrypted("x")})).await.unwrap().0["expiryDate"], encrypted("first"));
+            let body = json!({"value": encrypted("second"), "expiryDate": encrypted("second")});
+            assert_eq!(put(body).await.unwrap().0["expiryDate"], encrypted("second"));
+            assert_eq!(put(json!({"value": encrypted("third")})).await.unwrap().0["expiryDate"], Value::Null);
+
+            // A version brings its date back
+            let versions = SmSecretVersion::find_by_secret(&id, &conn).await;
+            let version = versions.iter().find(|v| v.value == encrypted("second")).unwrap();
+            assert_eq!(version.to_json().get("expiryDate"), None);
+            let data = Json(serde_json::from_value(json!({"versionId": version.uuid})).unwrap());
+            let headers_of_owner = headers(&owner, &conn).await.into();
+            let restored = restore_secret_version(id.clone(), data, headers_of_owner, db.conn(), nt).await.unwrap().0;
+            assert_eq!(restored["expiryDate"], encrypted("second"));
+
+            // In all lists
+            let listed = get_secrets(org.clone(), headers(&owner, &conn).await.into(), db.conn()).await.unwrap().0;
+            let find = |list: &Value| {
+                list["secrets"].as_array().unwrap().iter().find(|json| json["id"] == *id).unwrap()["expiryDate"].clone()
+            };
+            assert_eq!(find(&listed), encrypted("second"));
+            let ids = Json(vec![id.clone()]);
+            delete_secrets(ids, headers(&owner, &conn).await.into(), db.conn()).await.unwrap();
+            let trash = get_trash(org.clone(), headers(&owner, &conn).await, db.conn()).await.unwrap().0;
+            assert_eq!(find(&trash), encrypted("second"));
+        });
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn a_machine_gets_the_custom_field_a_person_has_connected() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await.uuid;
+            let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
+            let project = SmProject::new(org.clone(), encrypted("project"));
+            project.insert(&conn).await.unwrap();
+            let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
+            let policy = SmAccessPolicy {
+                service_account_uuid: account.uuid.clone(),
+                project_uuid: project.uuid.clone(),
+                can_write: true,
+            };
+            account.insert(&[policy], &conn).await.unwrap();
+            let mut cipher = entry(Some(&org), None, &conn).await;
+            let fields = |value: &str| {
+                let field =
+                    |name: &str, value: &str| json!({"type": 1, "name": encrypted(name), "value": encrypted(value)});
+                Some(json!([field("first", "not connected"), field("second", value)]).to_string())
+            };
+            cipher.fields = fields("old");
+            cipher.save(&conn).await.unwrap();
+
+            let mut link = link_to(&cipher);
+            link.as_object_mut().unwrap().extend(
+                json!({"field": "custom", "fieldName": encrypted("linked"), "fieldPosition": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            let body = json!({
+                "key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                "projectIds": [project.uuid], "link": link,
+            });
+            let data = Json(serde_json::from_value(body).unwrap());
+            let created = post_secret(org.clone(), data, headers(&owner, &conn).await.into(), db.conn());
+            let id: SmSecretId = serde_json::from_value(created.await.unwrap().0["id"].clone()).unwrap();
+
+            cipher.fields = fields("new");
+            cipher.save(&conn).await.unwrap();
+            let as_machine = || SmHeaders {
+                principal: SmPrincipal::Machine {
+                    service_account_uuid: account.uuid.clone(),
+                    org_uuid: org.clone(),
+                },
+                device_type: None,
+                ip: ClientIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                },
+            };
+            let json = get_secret(id.clone(), as_machine(), db.conn()).await.unwrap().0;
+            assert_eq!(json["vaultEntry"]["value"], encrypted("new"));
+            assert_eq!(json["vaultEntry"]["name"], encrypted("second"));
+            assert_eq!(json["vaultEntry"]["knownName"], encrypted("linked"));
+            assert!(!json.to_string().contains(&encrypted("not connected")));
+            // Lists never have values of an entry
+            let list = get_secrets(org.clone(), as_machine(), db.conn()).await.unwrap().0.to_string();
+            for of_entry in ["new", "second", "not connected"] {
+                assert!(!list.contains(&encrypted(of_entry)), "{of_entry}");
+            }
+        });
     }
 
     #[cfg(sqlite)]
@@ -1482,7 +1614,7 @@ mod tests {
             };
             let count = async || SmSecretInfo::find_by_org(&org, None, &conn).await.len();
 
-            for (name, cipher) in [("own", &own), ("visible", &visible), ("personal", &personal)] {
+            for (name, cipher) in [("own", &own), ("personal", &personal)] {
                 let json = put(json!({"link": link_to(cipher)})).await.unwrap().0;
                 assert_eq!(json["link"]["cipherId"], *cipher.uuid, "{name}");
                 assert_eq!((&json["link"]["state"], &json["outdated"]), (&json!("synced"), &json!(false)), "{name}");
@@ -1490,7 +1622,7 @@ mod tests {
                 assert_eq!(post(link_to(cipher)).await.unwrap().0["valueFromVault"], true, "{name}");
             }
             let connected = SmConnection::find_by_secret(&secret.uuid, &conn).await.unwrap();
-            let before = connected.to_json(&connected.status(&org));
+            let before = connected.to_json(&connected.status(&org).unwrap());
             let secrets = count().await;
 
             // They all look the same, whether there is such an entry or not. A wrong date doesn't change that
@@ -1522,6 +1654,9 @@ mod tests {
                 (with(json!({"field": "custom", "fieldName": "plain"})), "FieldName"),
                 (with(json!({"field": "custom", "fieldName": format!("2.{}", "a".repeat(1000))})), "FieldName"),
                 (with(json!({"fieldName": encrypted("name")})), "FieldName"),
+                (with(json!({"fieldPosition": 0})), "FieldPosition"),
+                (with(json!({"field": "privateKey"})), "doesn't have the field"),
+                (link_to(&visible), "another organization"),
                 (link_to(&note), "doesn't have the field"),
                 (with(json!({"cipherId": note.uuid, "field": "username"})), "doesn't have the field"),
             ] {
@@ -1539,7 +1674,7 @@ mod tests {
 
             // Nothing of all that was saved
             let connected = SmConnection::find_by_secret(&secret.uuid, &conn).await.unwrap();
-            assert_eq!(connected.to_json(&connected.status(&org)), before);
+            assert_eq!(connected.to_json(&connected.status(&org).unwrap()), before);
             assert_eq!(SmSecret::find_by_uuid(&secret.uuid, &conn).await.unwrap().value, encrypted("value"));
             assert_eq!(count().await, secrets);
 
@@ -1548,10 +1683,19 @@ mod tests {
             let date = own.updated_at.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             link["cipherRevisionDate"] = json!(date);
             assert_eq!(put(json!({"link": link})).await.unwrap().0["link"]["keptDifferent"], true);
-            let custom = with(json!({"cipherId": own.uuid, "field": "custom", "fieldName": encrypted("name")}));
-            let json = put(json!({"link": custom})).await.unwrap().0;
-            assert_eq!(json["link"]["fieldName"], encrypted("name"));
-            assert_eq!(json["link"]["keptDifferent"], false);
+            // Without a position the entry doesn't have the custom field anymore. That can be sent again and again
+            for (kept_different, position) in [(true, None), (false, None), (false, Some(Value::Null))] {
+                let mut custom = with(json!({
+                    "field": "custom", "fieldName": encrypted("name"), "keptDifferent": kept_different,
+                }));
+                if let Some(position) = position {
+                    custom["fieldPosition"] = position;
+                }
+                let link = put(json!({"link": custom})).await.unwrap().0["link"].take();
+                assert_eq!(link["fieldName"], encrypted("name"));
+                assert_eq!(link["keptDifferent"], kept_different);
+                assert_eq!((&link["state"], &link["entryTouched"]), (&json!("vaultChanged"), &json!(true)));
+            }
             // Missing isn't null
             assert_ne!(put(json!({"note": encrypted("other")})).await.unwrap().0["link"], Value::Null);
             assert_eq!(put(json!({"link": null})).await.unwrap().0["link"], Value::Null);
@@ -1592,6 +1736,11 @@ mod tests {
                 },
             };
             let as_owner = async || SmHeaders::from(headers(&owner, &conn).await);
+            // The answers to changes, no event tells about a value which was read there
+            let without_value = |json: Value| {
+                assert_eq!((json.get("value"), json.get("note")), (None, None));
+                json
+            };
 
             let new = async |link: Value| {
                 let body = json!({
@@ -1599,7 +1748,7 @@ mod tests {
                     "projectIds": [project.uuid], "link": link,
                 });
                 let data = Json(serde_json::from_value(body).unwrap());
-                post_secret(org.clone(), data, as_owner().await, db.conn()).await.unwrap().0
+                without_value(post_secret(org.clone(), data, as_owner().await, db.conn()).await.unwrap().0)
             };
             // Like upstream, the affected ones are those with a collection the entry is in
             let collection = Collection::new(org.clone(), "2.c".into(), None);
@@ -1614,11 +1763,13 @@ mod tests {
                 async |id: &SmSecretId, headers: SmHeaders| get_secret(id.clone(), headers, db.conn()).await.unwrap().0;
             let put = async |id: &SmSecretId, body: Value, headers: SmHeaders| {
                 let data = Json(serde_json::from_value(body).unwrap());
-                put_secret(id.clone(), data, headers, db.conn(), nt).await
+                put_secret(id.clone(), data, headers, db.conn(), nt).await.map(|json| without_value(json.0))
             };
 
             // Persons: the connection, and never the vault entry
-            let json = get(&id, as_owner().await).await;
+            let mut json = get(&id, as_owner().await).await;
+            assert_eq!((json["value"].take(), json["note"].take()), (json!(encrypted("v")), json!(encrypted("n"))));
+            json.as_object_mut().unwrap().retain(|name, _| !["value", "note"].contains(&name.as_str()));
             assert_eq!(json, connected);
             let link = json["link"].as_object().unwrap();
             let names: HashSet<&str> = link.keys().map(String::as_str).collect();
@@ -1693,17 +1844,19 @@ mod tests {
             assert_eq!(SmSecret::find_by_uuid(&id, &conn).await.unwrap().value, encrypted("v"));
 
             // Without the switch only the secret changes, with it both do
-            let json = put(&id, body.clone(), as_machine(1)).await.unwrap().0;
+            let json = put(&id, body.clone(), as_machine(1)).await.unwrap();
             assert_eq!((&json["vaultEntryChanged"], &json["connected"]), (&json!(false), &json!(true)));
             let link = get(&id, as_owner().await).await["link"].clone();
             assert_eq!(link["state"], "secretChanged");
             assert_eq!(link["secretChangedByServiceAccountId"], *machines[1]);
-            assert_eq!(put(&free, body.clone(), as_machine(0)).await.unwrap().0["vaultEntryChanged"], false);
-            // The same value again still brings it to the vault
+            assert_eq!(put(&free, body.clone(), as_machine(0)).await.unwrap()["vaultEntryChanged"], false);
+            // Only with a new value
+            assert_eq!(put(&id, body, as_machine(0)).await.unwrap()["vaultEntryChanged"], false);
+            let new_value = encrypted("newer");
+            let body = json!({"value": new_value, "vaultPassword": vault(&new_value, &revision)});
             let user_revision = async || User::find_by_uuid(&reader.uuid, &conn).await.unwrap().updated_at;
             let before = user_revision().await;
-            let json = put(&id, body, as_machine(0)).await.unwrap().0;
-            assert_eq!(json["vaultEntryChanged"], true);
+            assert_eq!(put(&id, body, as_machine(0)).await.unwrap()["vaultEntryChanged"], true);
             assert!(user_revision().await > before);
             assert_eq!(get(&id, as_owner().await).await["link"]["state"], "synced");
             let changed = Cipher::find_by_uuid(&cipher.uuid, &conn).await.unwrap();
@@ -1711,21 +1864,22 @@ mod tests {
 
             // An earlier value for both
             let versions = get_secret_versions(id.clone(), as_owner().await, db.conn()).await.unwrap().0;
-            assert_eq!(versions["data"][0]["fromVault"], true);
+            let first = versions["data"].as_array().unwrap().iter().find(|v| v["value"] == encrypted("v")).unwrap();
+            assert_eq!(first["fromVault"], true);
             let for_machine = get_secret_versions(id.clone(), as_machine(0), db.conn()).await.unwrap().0;
             assert_eq!(for_machine["data"][0]["id"], versions["data"][0]["id"]);
             assert!(!for_machine.to_string().contains("fromVault"));
             let revision = get(&id, as_machine(0)).await["vaultEntry"]["revisionDate"].clone();
             let restore = async |revision: &Value, headers: SmHeaders| {
-                let body =
-                    json!({"versionId": versions["data"][0]["id"], "vaultPassword": vault(&encrypted("v"), revision)});
+                let body = json!({"versionId": first["id"], "vaultPassword": vault(&encrypted("v"), revision)});
                 let data = Json(serde_json::from_value(body).unwrap());
-                restore_secret_version(id.clone(), data, headers, db.conn(), nt).await
+                let restored = restore_secret_version(id.clone(), data, headers, db.conn(), nt).await;
+                restored.map(|json| without_value(json.0))
             };
             assert!(restore(&revision, as_owner().await).await.unwrap_err().message().contains("Only a machine"));
-            let json = restore(&revision, as_machine(0)).await.unwrap().0;
-            assert_eq!((&json["value"], &json["vaultEntryChanged"]), (&json!(encrypted("v")), &json!(true)));
-            assert_eq!(get(&id, as_owner().await).await["valueFromVault"], true);
+            assert_eq!(restore(&revision, as_machine(0)).await.unwrap()["vaultEntryChanged"], true);
+            let secret = get(&id, as_owner().await).await;
+            assert_eq!((&secret["value"], &secret["valueFromVault"]), (&json!(encrypted("v")), &json!(true)));
 
             // The vault has something newer: every machine account which may read the secret can get it
             let mut cipher = Cipher::find_by_uuid(&cipher.uuid, &conn).await.unwrap();
@@ -1735,7 +1889,7 @@ mod tests {
             for i in 0..3 {
                 let json = get(&id, as_machine(i)).await;
                 assert_eq!(json["outdated"], true);
-                assert_eq!(json["vaultEntry"]["password"], encrypted("theirs"));
+                assert_eq!(json["vaultEntry"]["value"], encrypted("theirs"));
                 assert_eq!(json["vaultEntry"]["mayChange"], false);
             }
             let secret = get(&id, as_owner().await).await;

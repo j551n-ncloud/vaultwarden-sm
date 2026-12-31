@@ -441,6 +441,7 @@ table! {
         updated_at -> Timestamp,
         deleted_at -> Nullable<Timestamp>,
         from_vault -> Bool,
+        expiry_date -> Nullable<Text>,
     }
 }
 
@@ -456,6 +457,8 @@ table! {
         secret_changed_at -> Nullable<Timestamp>,
         secret_changed_by_service_account_uuid -> Nullable<Text>,
         secret_changed_by_member_uuid -> Nullable<Text>,
+        field_position -> Nullable<Integer>,
+        known_fields -> Nullable<Text>,
     }
 }
 
@@ -468,6 +471,7 @@ table! {
         editor_service_account_uuid -> Nullable<Text>,
         editor_member_uuid -> Nullable<Text>,
         from_vault -> Bool,
+        expiry_date -> Nullable<Text>,
     }
 }
 
