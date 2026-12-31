@@ -457,8 +457,6 @@ table! {
         secret_changed_at -> Nullable<Timestamp>,
         secret_changed_by_service_account_uuid -> Nullable<Text>,
         secret_changed_by_member_uuid -> Nullable<Text>,
-        field_position -> Nullable<Integer>,
-        known_fields -> Nullable<Text>,
     }
 }
 

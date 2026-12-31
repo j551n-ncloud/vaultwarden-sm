@@ -20,7 +20,7 @@ use crate::{
         schema::{ciphers, sm_access_policies, sm_secret_links, sm_secrets, sm_service_accounts, users_organizations},
     },
     error::MapResult,
-    util::{JsonMap, LowerCase, format_date, is_valid_symmetric_encrypted_string, lcase_first, parse_date},
+    util::{JsonMap, format_date, is_valid_symmetric_encrypted_string, lcase_first, parse_date},
 };
 
 use super::{
@@ -83,10 +83,6 @@ pub struct SmSecretLink {
     secret_changed_at: Option<NaiveDateTime>,
     secret_changed_by_service_account_uuid: Option<SmServiceAccountId>,
     secret_changed_by_member_uuid: Option<MembershipId>,
-    /// Of a custom field in the entry, if a machine account can be given its value
-    field_position: Option<i32>,
-    /// What the custom fields looked like then, see [`shape`]
-    known_fields: Option<String>,
 }
 
 /// What a connection needs of a cipher.
@@ -100,7 +96,6 @@ pub struct SmLinkedCipher {
     atype: i32,
     data: String,
     notes: Option<String>,
-    fields: Option<String>,
     deleted_at: Option<NaiveDateTime>,
 }
 
@@ -132,15 +127,11 @@ pub struct SmLinkStatus {
     pub vault_entry: Option<SmVaultEntry>,
 }
 
-/// All that a machine account may get to know of a vault entry: the one value a person has connected, with the name of
-/// its field if it is a custom one, the key which wraps both, and the revision.
+/// All that a machine account may get to know of a vault entry: the one value a person has connected, the key which wraps
+/// it, and the revision.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SmVaultEntry {
     value: Option<String>,
-    /// Of the custom field in the entry, together with its value
-    name: Option<String>,
-    /// The name the secret is connected to, only then. The machine account has to check that both are the same.
-    known_name: Option<String>,
     key: Option<String>,
     revision: NaiveDateTime,
     /// Whether the state allows a machine account to change it. It must be allowed to as well.
@@ -153,8 +144,6 @@ pub struct SmLinkRequest {
     pub cipher_uuid: CipherId,
     pub field: SmLinkField,
     pub field_name: Option<String>,
-    /// Of a custom field in the `fields` of the cipher, `None` if the cipher doesn't have it anymore
-    pub field_position: Option<i64>,
     /// Of the cipher the person has seen
     pub cipher_revision: NaiveDateTime,
     pub kept_different: bool,
@@ -205,22 +194,6 @@ fn password_date(login: &JsonMap) -> Option<NaiveDateTime> {
     Some(in_milliseconds(valid.unwrap_or_default()))
 }
 
-/// The type of a custom field like the clients get it, see `Cipher::to_json`.
-fn field_type(field: &Value) -> Value {
-    match field.get("type") {
-        Some(number @ Value::Number(_)) => number.clone(),
-        Some(Value::String(text)) => json!(text.parse::<u8>().unwrap_or(1)),
-        _ => json!(1),
-    }
-}
-
-/// What custom fields look like from outside: for each one its type and the length of its name, which stays the same
-/// when the name is encrypted again.
-fn shape(fields: &[Value]) -> String {
-    let shape: Vec<_> = fields.iter().map(|f| (field_type(f), f["name"].as_str().map(str::len))).collect();
-    json!(shape).to_string()
-}
-
 /// The `data` and `password_history` of a login with a new password.
 fn with_new_password(
     mut login: JsonMap,
@@ -269,47 +242,20 @@ impl SmLinkedCipher {
         self.data().filter(|_| self.atype == LOGIN)
     }
 
-    /// Like the clients get them, see `Cipher::to_json`.
-    fn custom_fields(&self) -> Vec<Value> {
-        let fields = self.fields.as_deref().and_then(|f| serde_json::from_str::<Vec<LowerCase<Value>>>(f).ok());
-        fields.unwrap_or_default().into_iter().map(|f| f.data).collect()
-    }
-
-    /// The position of a custom field and what the fields look like now, to find it again. `None` if it isn't one with
-    /// text of its own.
-    fn known_position(&self, position: i64) -> Option<(i32, String)> {
-        self.data()?;
-        let fields = self.custom_fields();
-        let field = fields.get(usize::try_from(position).ok()?)?;
-        if !matches!(field_type(field).as_u64(), Some(0 | 1)) {
-            return None;
-        }
-        Some((i32::try_from(position).ok()?, shape(&fields)))
-    }
-
-    /// What the entry has now where the secret is connected to, and for a custom field also its name there. Only
-    /// encrypted strings, so that nothing else ever leaves the vault.
-    fn connected_value(&self, link: &SmSecretLink, data: &JsonMap) -> Option<(String, Option<String>)> {
+    /// What the entry has now where the secret is connected to. Only encrypted strings, so that nothing else ever leaves
+    /// the vault. Never a custom field: the server can't read the names, so it can't tell one from another.
+    fn connected_value(&self, link: &SmSecretLink, data: &JsonMap) -> Option<String> {
         let encrypted = |value: Option<&Value>| {
             value.and_then(Value::as_str).filter(|v| is_valid_symmetric_encrypted_string(v)).map(str::to_owned)
         };
         let of_type = |atype, name| encrypted(get(data, name).filter(|_| self.atype == atype));
-        let value = match link.field.as_str() {
+        match link.field.as_str() {
             "password" => of_type(LOGIN, "password"),
             "username" => of_type(LOGIN, "username"),
             "privateKey" => of_type(SSH_KEY, "privateKey"),
             "notes" => self.notes.clone().filter(|notes| is_valid_symmetric_encrypted_string(notes)),
-            "custom" => {
-                let fields = self.custom_fields();
-                if link.known_fields != Some(shape(&fields)) {
-                    return None;
-                }
-                let field = fields.get(usize::try_from(link.field_position?).ok()?)?;
-                return Some((encrypted(field.get("value"))?, Some(encrypted(field.get("name"))?)));
-            }
             _ => None,
-        };
-        Some((value?, None))
+        }
     }
 
     fn find(uuid: &CipherId, conn: &mut DbConnInner) -> Result<Option<Self>, DieselError> {
@@ -333,8 +279,6 @@ impl SmVaultEntry {
         }
         json!({
             "value": self.value,
-            "name": self.name,
-            "knownName": self.known_name,
             "key": self.key,
             "mayChange": may_change,
             "revisionDate": format_date(&self.revision),
@@ -407,12 +351,8 @@ impl SmConnection {
         // different, this could be the very value they have rejected
         let has_new_value = state == SmLinkState::VaultChanged && (is_password || !link.kept_different);
         let vault_entry = cipher.data().filter(|_| is_in_same_org && !entry_in_trash).map(|data| {
-            let (value, name) = has_new_value.then(|| cipher.connected_value(link, &data)).flatten().unzip();
-            let name = name.flatten();
             SmVaultEntry {
-                value,
-                known_name: name.as_ref().and_then(|_| link.field_name.clone()),
-                name,
+                value: has_new_value.then(|| cipher.connected_value(link, &data)).flatten(),
                 key: cipher.key.clone().filter(|key| !key.is_empty()),
                 revision: cipher.updated_at,
                 // Only ever a password. If a person kept the vault different from the secret, a person is asked about
@@ -580,24 +520,13 @@ impl SmSecretLink {
         if !is_same_revision(cipher.updated_at, request.cipher_revision) {
             return Ok(Err(SmUpdate::EntryConflict));
         }
-        // From the same cipher as the known dates, so that they fit together
-        let (field_position, known_fields) =
-            request.field_position.and_then(|position| cipher.known_position(position)).unzip();
-        // Without a position the entry has no such field anymore, so it never counts as in sync
-        let is_gone = request.field == SmLinkField::Custom && request.field_position.is_none();
         Ok(Ok(Self {
             secret_uuid: secret_uuid.clone(),
             cipher_uuid: request.cipher_uuid,
             field: request.field.as_str().to_owned(),
             field_name: request.field_name,
-            field_position,
-            known_fields,
             kept_different: request.kept_different,
-            known_updated_at: if is_gone {
-                DateTime::UNIX_EPOCH.naive_utc()
-            } else {
-                cipher.updated_at
-            },
+            known_updated_at: cipher.updated_at,
             known_password_date: cipher.login().as_ref().and_then(password_date),
             secret_changed_at: None,
             secret_changed_by_service_account_uuid: None,
@@ -702,8 +631,6 @@ mod tests {
                 cipher_uuid: "cipher".to_owned().into(),
                 field: field.as_str().to_owned(),
                 field_name: None,
-                field_position: None,
-                known_fields: None,
                 kept_different: false,
                 known_updated_at: date(BASE),
                 known_password_date: Some(date(BASE)),
@@ -719,7 +646,6 @@ mod tests {
                 atype: LOGIN,
                 data: login("password", Some(BASE)),
                 notes: None,
-                fields: None,
                 deleted_at: None,
             },
             owner: None,
@@ -875,7 +801,7 @@ mod tests {
         assert_eq!(
             synced.to_json(true),
             json!({
-                "value": null, "name": null, "knownName": null, "key": key, "mayChange": true,
+                "value": null, "key": key, "mayChange": true,
                 "revisionDate": "2026-12-31T01:02:03.004000Z",
             })
         );
@@ -902,8 +828,7 @@ mod tests {
         for may_write in [true, false] {
             let entry = with(&[new_password]).unwrap().to_json(may_write);
             assert_eq!((&entry["value"], &entry["mayChange"]), (&json!(encrypted("new")), &json!(false)));
-            assert_eq!((&entry["name"], &entry["knownName"]), (&Value::Null, &Value::Null));
-            assert_eq!(entry.as_object().unwrap().len(), 6);
+            assert_eq!(entry.as_object().unwrap().len(), 4);
             // A person has to decide
             assert_eq!(with(&[new_password, secret_changed]).unwrap().to_json(may_write), Value::Null);
             let old_copy: Change = |c| c.cipher.data = login("old", Some(EARLIER));
@@ -940,36 +865,17 @@ mod tests {
         }
     }
 
-    const FIELDS: [SmLinkField; 5] = [
-        SmLinkField::Password,
-        SmLinkField::Username,
-        SmLinkField::PrivateKey,
-        SmLinkField::Notes,
-        SmLinkField::Custom,
-    ];
+    /// All but a custom field.
+    const FIELDS: [SmLinkField; 4] =
+        [SmLinkField::Password, SmLinkField::Username, SmLinkField::PrivateKey, SmLinkField::Notes];
 
-    fn custom(field_type: u8, name: &str, value: &str) -> Value {
-        json!({"type": field_type, "name": encrypted(name), "value": encrypted(value), "linkedId": null})
-    }
-
-    fn fields(fields: &[Value]) -> Option<String> {
-        Some(json!(fields).to_string())
-    }
-
-    /// In sync, with an entry which has the field. A custom one is the second of three.
+    /// In sync, with an entry which has the field.
     fn connection_to(field: SmLinkField) -> SmConnection {
         let mut connection = connection(field);
         connection.cipher.notes = Some(encrypted("notes"));
-        connection.cipher.fields =
-            fields(&[custom(2, "checkbox", "true"), custom(1, "token", "custom"), custom(0, "other", "other")]);
         if field == SmLinkField::PrivateKey {
             connection.cipher.atype = SSH_KEY;
             connection.cipher.data = json!({"privateKey": encrypted("privateKey"), "publicKey": "2.p"}).to_string();
-        }
-        if field == SmLinkField::Custom {
-            connection.link.field_name = Some(encrypted("linked name"));
-            (connection.link.field_position, connection.link.known_fields) =
-                connection.cipher.known_position(1).unzip();
         }
         connection
     }
@@ -987,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn every_connected_value_reaches_machines_while_only_the_vault_is_newer() {
+    fn connected_values_reach_machines_while_only_the_vault_is_newer() {
         type Change = fn(&mut SmConnection);
         for field in FIELDS {
             let value = json!(encrypted(if field == SmLinkField::Username {
@@ -1008,15 +914,10 @@ mod tests {
 
             connection.link.secret_changed_at = None;
             assert_eq!(status(&connection).state, SmLinkState::VaultChanged);
-            let (name, known_name) = if field == SmLinkField::Custom {
-                (json!(encrypted("token")), json!(encrypted("linked name")))
-            } else {
-                (Value::Null, Value::Null)
-            };
             assert_eq!(
                 entry_json(&connection),
                 json!({
-                    "value": value, "name": name, "knownName": known_name, "key": "2.key", "mayChange": false,
+                    "value": value, "key": "2.key", "mayChange": false,
                     "revisionDate": "2026-12-31T01:02:03.005000Z",
                 }),
                 "{field:?}"
@@ -1055,18 +956,11 @@ mod tests {
             for invalid in [json!("plaintext"), json!(""), json!(null), json!(5), json!({"a": 1}), json!("2.a|b|c")] {
                 let mut connection = connection_to(field);
                 touch(&mut connection);
-                match field {
-                    SmLinkField::Notes => connection.cipher.notes = invalid.as_str().map(str::to_owned),
-                    SmLinkField::Custom => {
-                        let mut entry: Vec<Value> =
-                            serde_json::from_str(connection.cipher.fields.as_ref().unwrap()).unwrap();
-                        entry[1]["value"] = invalid.clone();
-                        connection.cipher.fields = fields(&entry);
-                    }
-                    _ => {
-                        let data = json!({field.as_str(): invalid, "passwordRevisionDate": LATER});
-                        connection.cipher.data = data.to_string();
-                    }
+                if field == SmLinkField::Notes {
+                    connection.cipher.notes = invalid.as_str().map(str::to_owned);
+                } else {
+                    let data = json!({field.as_str(): invalid, "passwordRevisionDate": LATER});
+                    connection.cipher.data = data.to_string();
                 }
                 assert_eq!(entry_json(&connection), Value::Null, "{field:?}, {invalid}");
             }
@@ -1081,81 +975,10 @@ mod tests {
             connection.cipher.data = json!({key: encrypted("old")}).to_string();
             assert_eq!(entry_json(&connection)["value"], encrypted("old"));
         }
-
-        let mut connection = connection_to(SmLinkField::Custom);
-        touch(&mut connection);
-        let old = |field_type: Value, name: &str, value: &str| json!({"Type": field_type, "Name": encrypted(name), "Value": encrypted(value)});
-        connection.cipher.fields = fields(&[
-            old(json!("2"), "checkbox", "true"),
-            old(json!("1"), "token", "old"),
-            old(json!("0"), "other", "x"),
-        ]);
-        let entry = entry_json(&connection);
-        assert_eq!((&entry["value"], &entry["name"]), (&json!(encrypted("old")), &json!(encrypted("token"))));
-        // What isn't a type at all is a hidden field for the clients
-        assert_eq!(field_type(&json!({"type": "x"})), 1);
-        assert_eq!(field_type(&json!({})), 1);
     }
 
     #[test]
-    fn a_custom_field_is_only_given_while_the_fields_look_the_same() {
-        let checkbox = custom(2, "checkbox", "true");
-        let token = custom(1, "token", "new");
-        let other = custom(0, "other", "other");
-        // Of the same length, and longer than what fits in the same block
-        let renamed = custom(1, "tokem", "new");
-        let longer = custom(1, "a much longer name than before", "new");
-        let same = [checkbox.clone(), token.clone(), other.clone()];
-        for (name, entry, is_given) in [
-            ("same", same.to_vec(), true),
-            ("renamed to the same length", vec![checkbox.clone(), renamed, other.clone()], true),
-            ("renamed", vec![checkbox.clone(), longer, other.clone()], false),
-            ("added", [&same[..], &[custom(0, "new", "x")]].concat(), false),
-            ("added in front", [&[custom(0, "new", "x")], &same[..]].concat(), false),
-            ("removed", vec![checkbox.clone(), token.clone()], false),
-            ("reordered", vec![token.clone(), checkbox.clone(), other.clone()], false),
-            ("another type", vec![checkbox.clone(), custom(0, "token", "new"), other.clone()], false),
-            ("none", Vec::new(), false),
-        ] {
-            let mut connection = connection_to(SmLinkField::Custom);
-            touch(&mut connection);
-            connection.cipher.fields = fields(&entry);
-            assert_eq!(entry_json(&connection) != Value::Null, is_given, "{name}");
-        }
-
-        // Without a position, and with a name which would give away what it is called
-        let mut connection = connection_to(SmLinkField::Custom);
-        touch(&mut connection);
-        connection.link.field_position = None;
-        assert_eq!(entry_json(&connection), Value::Null);
-        let mut connection = connection_to(SmLinkField::Custom);
-        touch(&mut connection);
-        let mut entry = same.to_vec();
-        entry[1]["name"] = json!("x".repeat(entry[1]["name"].as_str().unwrap().len()));
-        connection.cipher.fields = fields(&entry);
-        assert_eq!(entry_json(&connection), Value::Null);
-
-        // Which positions are stored
-        let mut cipher = connection_to(SmLinkField::Custom).cipher;
-        cipher.fields = fields(&[checkbox, token, other, custom(3, "linked", "x")]);
-        for (position, is_stored) in
-            [(-1, false), (0, false), (1, true), (2, true), (3, false), (4, false), (i64::MAX, false)]
-        {
-            assert_eq!(cipher.known_position(position).is_some(), is_stored, "{position}");
-        }
-        for unreadable in [r#"{"format_version":1}"#, "{"] {
-            cipher.data = unreadable.into();
-            assert_eq!(cipher.known_position(1), None);
-        }
-        cipher.data = "{}".into();
-        for damaged in [None, Some("{".to_owned()), Some("[1]".to_owned())] {
-            cipher.fields = damaged;
-            assert_eq!(cipher.known_position(0), None);
-        }
-    }
-
-    #[test]
-    fn a_sync_stores_where_the_custom_field_is() {
+    fn a_machine_never_gets_a_custom_field_from_the_entry() {
         test_db::run(async |db| {
             let conn = db.conn();
             let Setup {
@@ -1163,47 +986,40 @@ mod tests {
                 secret,
                 ..
             } = setup(&conn).await;
+            let field =
+                |name: &str, value: &str| json!({"type": 1, "name": encrypted(name), "value": encrypted(value)});
             let mut cipher = org_login(&org, &conn).await;
-            cipher.fields = fields(&[custom(0, "a", "first"), custom(1, "token", "second")]);
+            cipher.fields = Some(json!([field("token", "first")]).to_string());
             cipher.save(&conn).await.unwrap();
-            let sync = async |field_position, cipher: &Cipher| {
-                let mut stored = SmSecret::find_by_uuid(&secret, &conn).await.unwrap();
-                let change = SmSecretChange {
-                    link: SmLinkChange::Sync(SmLinkRequest {
-                        field_name: Some(encrypted("token")),
-                        field_position,
-                        ..request(cipher, SmLinkField::Custom)
-                    }),
-                    ..SmSecretChange::default()
-                };
-                stored.update(change, SmEditor::default(), &conn).await.unwrap();
-                SmConnection::find_by_secret(&secret, &conn).await.unwrap()
+            let mut stored = SmSecret::find_by_uuid(&secret, &conn).await.unwrap();
+            let change = SmSecretChange {
+                link: SmLinkChange::Sync(SmLinkRequest {
+                    field_name: Some(encrypted("token")),
+                    ..request(&cipher, SmLinkField::Custom)
+                }),
+                ..SmSecretChange::default()
             };
-            let connection = sync(Some(1), &cipher).await;
-            assert_eq!(connection.link.field_position, Some(1));
-            assert!(connection.link.known_fields.is_some());
+            stored.update(change, SmEditor::default(), &conn).await.unwrap();
 
-            // Saved again with another value
-            cipher.fields = fields(&[custom(0, "a", "first"), custom(1, "token", "third")]);
-            cipher.save(&conn).await.unwrap();
-            let connection = SmConnection::find_by_secret(&secret, &conn).await.unwrap();
-            let entry = connection.status(&org).unwrap().vault_entry.unwrap().to_json(false);
-            assert_eq!(entry["value"], encrypted("third"));
-
-            // The entry doesn't have it anymore, so nothing else gets to machines and it never counts as in sync
-            for _ in 0..2 {
-                let connection = sync(None, &cipher).await;
-                assert_eq!((&connection.link.field_position, &connection.link.known_fields), (&None, &None));
+            // As connected, then saved with a new value, renamed, moved and deleted
+            for (fields, expected) in [
+                (None, SmLinkState::Synced),
+                (Some(vec![field("token", "second")]), SmLinkState::VaultChanged),
+                (Some(vec![field("renamed", "second")]), SmLinkState::VaultChanged),
+                (Some(vec![field("other", "x"), field("token", "second")]), SmLinkState::VaultChanged),
+                (Some(Vec::new()), SmLinkState::VaultChanged),
+            ] {
+                if let Some(fields) = &fields {
+                    cipher.fields = Some(json!(fields).to_string());
+                    cipher.save(&conn).await.unwrap();
+                }
+                let connection = SmConnection::find_by_secret(&secret, &conn).await.unwrap();
                 let status = connection.status(&org).unwrap();
-                assert_eq!((status.state, status.entry_touched), (SmLinkState::VaultChanged, true));
-                assert_eq!(status.vault_entry.unwrap().to_json(true), Value::Null);
+                assert_eq!(status.state, expected, "{fields:?}");
+                assert_eq!(connection.to_json(&status)["field"], "custom");
+                let of_machine = status.vault_entry.map_or(Value::Null, |entry| entry.to_json(true));
+                assert_eq!(of_machine, Value::Null, "{fields:?}");
             }
-            // Not the same as an entry the server can't read
-            cipher.data = json!({"format_version": 1}).to_string();
-            cipher.save(&conn).await.unwrap();
-            let connection = sync(Some(1), &cipher).await;
-            assert_eq!(connection.link.field_position, None);
-            assert_eq!(connection.status(&org).unwrap().state, SmLinkState::Synced);
         });
     }
 
@@ -1310,7 +1126,6 @@ mod tests {
             cipher_uuid: cipher.uuid.clone(),
             field,
             field_name: None,
-            field_position: None,
             cipher_revision: cipher.updated_at,
             kept_different: false,
         }

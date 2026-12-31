@@ -31,9 +31,7 @@ CREATE TABLE sm_secret_links (
     known_password_date                    DATETIME,
     secret_changed_at                      DATETIME,
     secret_changed_by_service_account_uuid TEXT,
-    secret_changed_by_member_uuid          TEXT,
-    field_position                         INTEGER,
-    known_fields                           TEXT
+    secret_changed_by_member_uuid          TEXT
 );
 
 CREATE TABLE sm_service_accounts (

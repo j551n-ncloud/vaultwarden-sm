@@ -411,8 +411,6 @@ struct LinkData {
     cipher_id: CipherId,
     field: SmLinkField,
     field_name: Option<String>,
-    /// Of a custom field in the `fields` of the cipher as the server sent it, missing if it isn't there anymore
-    field_position: Option<i64>,
     /// The `revisionDate` of the cipher which the person has seen
     cipher_revision_date: String,
     kept_different: Option<bool>,
@@ -447,9 +445,6 @@ async fn check_link(
         (_, Some(_)) => err!("The field FieldName is only for a custom field"),
         (_, None) => {}
     }
-    if data.field != SmLinkField::Custom && data.field_position.is_some() {
-        err!("The field FieldPosition is only for a custom field")
-    }
     let kept_different = data.kept_different.unwrap_or(false);
     if kept_different && has_value {
         err!("Both sides can't stay different with a new value")
@@ -476,7 +471,6 @@ async fn check_link(
         cipher_uuid: cipher.uuid,
         field: data.field,
         field_name: data.field_name,
-        field_position: data.field_position,
         cipher_revision,
         kept_different,
     }))
@@ -1491,7 +1485,7 @@ mod tests {
 
     #[cfg(sqlite)]
     #[test]
-    fn a_machine_gets_the_custom_field_a_person_has_connected() {
+    fn a_machine_gets_no_custom_field_of_the_entry() {
         test_db::run(async |db| {
             let conn = db.conn();
             let org = test_db::organization(&conn).await.uuid;
@@ -1515,6 +1509,7 @@ mod tests {
             cipher.save(&conn).await.unwrap();
 
             let mut link = link_to(&cipher);
+            // An old web vault still sends the position, which is ignored
             link.as_object_mut().unwrap().extend(
                 json!({"field": "custom", "fieldName": encrypted("linked"), "fieldPosition": 1})
                     .as_object()
@@ -1542,14 +1537,12 @@ mod tests {
                 },
             };
             let json = get_secret(id.clone(), as_machine(), db.conn()).await.unwrap().0;
-            assert_eq!(json["vaultEntry"]["value"], encrypted("new"));
-            assert_eq!(json["vaultEntry"]["name"], encrypted("second"));
-            assert_eq!(json["vaultEntry"]["knownName"], encrypted("linked"));
-            assert!(!json.to_string().contains(&encrypted("not connected")));
-            // Lists never have values of an entry
-            let list = get_secrets(org.clone(), as_machine(), db.conn()).await.unwrap().0.to_string();
-            for of_entry in ["new", "second", "not connected"] {
-                assert!(!list.contains(&encrypted(of_entry)), "{of_entry}");
+            assert_eq!((&json["vaultEntry"], &json["outdated"]), (&Value::Null, &json!(true)));
+            assert_eq!(json["value"], encrypted("v"));
+            // Nor anywhere else, also not in lists
+            let list = get_secrets(org.clone(), as_machine(), db.conn()).await.unwrap().0;
+            for of_entry in ["new", "not connected"] {
+                assert!(!format!("{json}{list}").contains(&encrypted(of_entry)), "{of_entry}");
             }
         });
     }
@@ -1654,7 +1647,6 @@ mod tests {
                 (with(json!({"field": "custom", "fieldName": "plain"})), "FieldName"),
                 (with(json!({"field": "custom", "fieldName": format!("2.{}", "a".repeat(1000))})), "FieldName"),
                 (with(json!({"fieldName": encrypted("name")})), "FieldName"),
-                (with(json!({"fieldPosition": 0})), "FieldPosition"),
                 (with(json!({"field": "privateKey"})), "doesn't have the field"),
                 (link_to(&visible), "another organization"),
                 (link_to(&note), "doesn't have the field"),
@@ -1683,19 +1675,6 @@ mod tests {
             let date = own.updated_at.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             link["cipherRevisionDate"] = json!(date);
             assert_eq!(put(json!({"link": link})).await.unwrap().0["link"]["keptDifferent"], true);
-            // Without a position the entry doesn't have the custom field anymore. That can be sent again and again
-            for (kept_different, position) in [(true, None), (false, None), (false, Some(Value::Null))] {
-                let mut custom = with(json!({
-                    "field": "custom", "fieldName": encrypted("name"), "keptDifferent": kept_different,
-                }));
-                if let Some(position) = position {
-                    custom["fieldPosition"] = position;
-                }
-                let link = put(json!({"link": custom})).await.unwrap().0["link"].take();
-                assert_eq!(link["fieldName"], encrypted("name"));
-                assert_eq!(link["keptDifferent"], kept_different);
-                assert_eq!((&link["state"], &link["entryTouched"]), (&json!("vaultChanged"), &json!(true)));
-            }
             // Missing isn't null
             assert_ne!(put(json!({"note": encrypted("other")})).await.unwrap().0["link"], Value::Null);
             assert_eq!(put(json!({"link": null})).await.unwrap().0["link"], Value::Null);
