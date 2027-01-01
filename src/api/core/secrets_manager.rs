@@ -1760,16 +1760,6 @@ mod tests {
     #[cfg(sqlite)]
     const MAX_VALUE_LEN: usize = 35_000;
 
-    #[cfg(sqlite)]
-    fn code_of<T>(result: ApiResult<T>) -> u16 {
-        result.map_or_else(|e| e.get_code(), |_| 200)
-    }
-
-    #[cfg(sqlite)]
-    fn body<T: serde::de::DeserializeOwned>(value: Value) -> Json<T> {
-        Json(serde_json::from_value(value).unwrap())
-    }
-
     /// Every route, for a person and for a machine account with a token from before.
     #[cfg(sqlite)]
     #[test]
