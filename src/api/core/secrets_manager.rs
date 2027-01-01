@@ -22,7 +22,7 @@ use rocket::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use super::events::{SmEventTarget, log_sm_event, sm_event};
+use super::events::{SmEventTarget, log_sm_event, save_sm_event, sm_event};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
@@ -238,6 +238,13 @@ async fn log_account_event(event_type: EventType, account: &SmServiceAccount, he
     log_sm_event(event_type, SmEventTarget::ServiceAccount(&account.uuid), &account.org_uuid, headers, conn).await;
 }
 
+/// The event log has no column for the token, so the server log says which one it was, and who did it.
+fn log_token_change(what: &str, token: &SmAccessTokenId, account: &SmServiceAccount, headers: &SmHeaders) {
+    if let SmPrincipal::User(user_id) = &headers.principal {
+        info!("Access token {token} of machine account {} {what} by user {user_id}", account.uuid);
+    }
+}
+
 fn list(data: &[Value]) -> Json<Value> {
     Json(json!({
         "data": data,
@@ -273,7 +280,7 @@ async fn post_project(org_id: OrganizationId, data: Json<NameData>, headers: Hea
     let headers = SmHeaders::from(headers);
     let data = data.into_inner();
     check_admin(&headers.principal, &org_id, &conn).await?;
-    check_encrypted(&data.name, 1000, "Name")?;
+    check_name(&data.name, "Name")?;
 
     let project = SmProject::new(org_id, data.name);
     if !project.insert(SmActor::Of(&headers.principal), &conn).await? {
@@ -293,7 +300,7 @@ async fn put_project(project_id: SmProjectId, data: Json<NameData>, headers: Hea
         not_found!("Project doesn't exist")
     };
     check_admin(&headers.principal, &project.org_uuid, &conn).await?;
-    check_encrypted(&data.name, 1000, "Name")?;
+    check_name(&data.name, "Name")?;
 
     if !project.rename(SmActor::Of(&headers.principal), data.name, &conn).await? {
         not_found!("The project was deleted in the meantime")
@@ -549,7 +556,8 @@ async fn check_link(
     };
     let data: LinkData = match serde_json::from_value(data) {
         Ok(data) => data,
-        Err(e) => err_code!("Invalid link", format!("Invalid link: {e}"), 422),
+        // The error of serde quotes what was sent, so only its kind is logged
+        Err(e) => err_code!("Invalid link", format!("Invalid link: {:?}", e.classify()), 422),
     };
 
     match (data.field, &data.field_name) {
@@ -613,7 +621,7 @@ fn check_vault_password(
     if !has_value {
         err!("The vault entry can only be changed together with the value of the secret")
     }
-    check_encrypted(&data.password, MAX_VALUE_LEN, "Password")?;
+    check_value(&data.password, "Password")?;
     Ok(Some(SmVaultPassword {
         password: data.password,
         last_known_revision: parse_date(&data.last_known_revision_date).map_res("Invalid lastKnownRevisionDate")?,
@@ -635,7 +643,43 @@ struct SecretData {
     vault_password: Option<VaultPasswordData>,
 }
 
-const MAX_VALUE_LEN: usize = 35_000;
+/// A limit from the settings
+fn setting(limit: u32) -> usize {
+    limit as usize
+}
+
+/// Like [`check_encrypted`], with a limit from the settings and an error of its own for it.
+fn check_size(value: &str, max_len: u32, field: &str, name: &str) -> EmptyResult {
+    if value.len() > setting(max_len) {
+        err!(format!("The field {field} is too long. The server allows {max_len} encrypted characters ({name})"))
+    }
+    check_encrypted(value, setting(max_len), field)
+}
+
+fn check_name(name: &str, field: &str) -> EmptyResult {
+    check_size(name, CONFIG.sm_max_name_length(), field, "SM_MAX_NAME_LENGTH")
+}
+
+fn check_value(value: &str, field: &str) -> EmptyResult {
+    check_size(value, CONFIG.sm_max_value_length(), field, "SM_MAX_VALUE_LENGTH")
+}
+
+fn check_note(note: &str) -> EmptyResult {
+    check_size(note, CONFIG.sm_max_note_length(), "Note", "SM_MAX_NOTE_LENGTH")
+}
+
+/// Before a new secret. Several at the very same time can end up a few above the limit, which is fine for a disk.
+async fn check_secret_count(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    let max = CONFIG.sm_max_secrets_per_organization();
+    if SmSecret::count_in(org_id, conn).await? >= i64::from(max) {
+        err!(format!(
+            "The organization already has {max} secrets, the most the server allows \
+            (SM_MAX_SECRETS_PER_ORGANIZATION). Secrets in the trash count too."
+        ))
+    }
+    Ok(())
+}
+
 /// A date as text is short
 const MAX_EXPIRY_DATE_LEN: usize = 200;
 
@@ -696,9 +740,9 @@ async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: Sm
     check_on(&org_id, &conn).await?;
     let data = data.into_inner();
     let (project_id, access) = target_project(data.project_ids.unwrap_or_default(), &org_id, &headers, &conn).await?;
-    check_encrypted(&data.key, 1000, "Key")?;
-    check_encrypted(&data.value, MAX_VALUE_LEN, "Value")?;
-    check_encrypted(&data.note, 10_000, "Note")?;
+    check_name(&data.key, "Key")?;
+    check_value(&data.value, "Value")?;
+    check_note(&data.note)?;
     if let Some(date) = &data.expiry_date {
         check_encrypted(date, MAX_EXPIRY_DATE_LEN, "ExpiryDate")?;
     }
@@ -711,6 +755,7 @@ async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: Sm
         SmLinkChange::Keep | SmLinkChange::Disconnect => None,
     };
 
+    check_secret_count(&org_id, &conn).await?;
     let mut secret = SmSecret::new(org_id, project_id, data.key, data.value, data.note);
     secret.from_vault = link.is_some();
     secret.expiry_date = data.expiry_date;
@@ -724,7 +769,6 @@ async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: Sm
 
 /// What is missing stays as it is. An empty list of projects isn't missing: it takes the secret out of its project.
 ///
-/// Older clients also send `valueChanged`. It isn't needed, a value which is sent and differs replaces the stored one.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SecretUpdateData {
@@ -741,6 +785,22 @@ struct SecretUpdateData {
     link: LinkInput,
     /// Ours, only for machine accounts
     vault_password: Option<VaultPasswordData>,
+    /// `false` from a machine account says that the value it sends is the one which is stored, see
+    /// [`Self::drop_unchanged_value`]
+    value_changed: Option<bool>,
+}
+
+impl SecretUpdateData {
+    /// The server can't compare encrypted values, every encryption looks different. So a machine account which writes
+    /// the same value again has to say so. Otherwise it would push the earlier values out of the versions and out of the
+    /// password history of the vault entry.
+    fn drop_unchanged_value(&mut self, principal: &SmPrincipal) {
+        if self.value_changed == Some(false) && matches!(principal, SmPrincipal::Machine { .. }) {
+            self.value = None;
+            self.expiry_date = None;
+            self.vault_password = None;
+        }
+    }
 }
 
 fn parse_last_known_revision(date: Option<&str>) -> ApiResult<Option<NaiveDateTime>> {
@@ -756,7 +816,8 @@ async fn put_secret(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    let data = data.into_inner();
+    let mut data = data.into_inner();
+    data.drop_unchanged_value(&headers.principal);
     let Some(mut secret) = SmSecret::find_by_uuid(&secret_id, &conn).await else {
         not_found!("Secret doesn't exist")
     };
@@ -774,15 +835,17 @@ async fn put_secret(
     if data.expiry_date.is_some() && data.value.is_none() {
         err!("The expiry date can only be set together with the value")
     }
-    for (value, max_len, field) in [
-        (&data.key, 1000, "Key"),
-        (&data.value, MAX_VALUE_LEN, "Value"),
-        (&data.note, 10_000, "Note"),
-        (&data.expiry_date, MAX_EXPIRY_DATE_LEN, "ExpiryDate"),
-    ] {
-        if let Some(value) = value {
-            check_encrypted(value, max_len, field)?;
-        }
+    if let Some(key) = &data.key {
+        check_name(key, "Key")?;
+    }
+    if let Some(value) = &data.value {
+        check_value(value, "Value")?;
+    }
+    if let Some(note) = &data.note {
+        check_note(note)?;
+    }
+    if let Some(date) = &data.expiry_date {
+        check_encrypted(date, MAX_EXPIRY_DATE_LEN, "ExpiryDate")?;
     }
     let last_known_revision = parse_last_known_revision(data.last_known_revision_date.as_deref())?;
     let vault_password = check_vault_password(data.vault_password, data.value.is_some(), &headers.principal)?;
@@ -831,6 +894,8 @@ async fn update_secret(
     if let Some(cipher) = Cipher::find_by_uuid(&cipher_id, conn).await {
         let user_ids = cipher.update_users_revision(conn).await;
         nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &user_ids, None, None, conn).await;
+    } else {
+        error!("The vault entry {cipher_id} was changed, but it can't be read to tell its users about it");
     }
     log_entry_event(&cipher_id, &secret.uuid, &secret.org_uuid, headers, conn).await;
     Ok((true, view))
@@ -847,7 +912,7 @@ async fn log_entry_event(
 ) {
     let target = SmEventTarget::VaultEntry(cipher_id, secret_id);
     if let Some(event) = sm_event(EventType::CipherUpdated, target, org_id, headers) {
-        event.save(conn).await.unwrap_or(());
+        save_sm_event(&event, conn).await;
     }
 }
 
@@ -1061,7 +1126,7 @@ async fn post_service_account(
     let headers = SmHeaders::from(headers);
     let data = data.into_inner();
     check_admin(&headers.principal, &org_id, &conn).await?;
-    check_encrypted(&data.name, 1000, "Name")?;
+    check_name(&data.name, "Name")?;
 
     let mut account = SmServiceAccount::new(org_id, data.name);
     account.may_change_vault = data.may_change_vault.unwrap_or(false);
@@ -1087,7 +1152,7 @@ async fn put_service_account(
     let headers = SmHeaders::from(headers);
     let data = data.into_inner();
     let mut account = managed_account(&account_id, &headers, &conn).await?;
-    check_encrypted(&data.name, 1000, "Name")?;
+    check_name(&data.name, "Name")?;
     if !account.rename(SmActor::Of(&headers.principal), data.name, &conn).await? {
         not_found!("The machine account was deleted in the meantime")
     }
@@ -1259,6 +1324,7 @@ async fn post_access_token(
         not_found!("The machine account was deleted in the meantime")
     }
     log_account_event(EventType::ServiceAccountTokenCreated, &account, &headers, &conn).await;
+    log_token_change("created", &token.uuid, &account, &headers);
 
     // The only time the client secret is sent
     let mut json = token.to_json();
@@ -1286,8 +1352,9 @@ async fn revoke_access_tokens(
         not_found!("Not all of the tokens belong to the machine account")
     }
     // One for each token, though the event log has no column for which one it was
-    for _ in &ids {
+    for id in &ids {
         log_account_event(EventType::ServiceAccountTokenRevoked, &account, &headers, &conn).await;
+        log_token_change("revoked", id, &account, &headers);
     }
     Ok(())
 }
@@ -1722,6 +1789,10 @@ mod tests {
             assert!(response.into_string().unwrap().contains("only available with a SQLite database"));
         }
     }
+
+    /// The default of `SM_MAX_VALUE_LENGTH`
+    #[cfg(sqlite)]
+    const MAX_VALUE_LEN: usize = 35_000;
 
     #[cfg(sqlite)]
     fn code_of<T>(result: ApiResult<T>) -> u16 {
@@ -2398,6 +2469,11 @@ mod tests {
                 post_secret(org.clone(), data, headers(&owner, &conn).await.into(), db.conn()).await
             };
             let count = async || SmSecretInfo::find_by_org(&org, None, &conn).await.len();
+            // What was sent stays out of the error, which is logged
+            let marker = "plaintext-marker-5a1d";
+            let link = json!({"cipherId": own.uuid, "field": marker, "cipherRevisionDate": "now"});
+            let refused = put(json!({"link": link})).await.unwrap_err();
+            assert!(!format!("{refused:?}{refused}").contains(marker), "{refused:?}");
 
             for (name, cipher) in [("own", &own), ("personal", &personal)] {
                 let json = put(json!({"link": link_to(cipher)})).await.unwrap().0;
@@ -2630,6 +2706,20 @@ mod tests {
             assert_eq!(get(&id, as_owner().await).await["link"]["state"], "synced");
             let changed = Cipher::find_by_uuid(&cipher.uuid, &conn).await.unwrap();
             assert!(changed.data.contains(&new_value));
+
+            // The same password again: encrypted it looks new, so the machine says that it isn't. Nothing is pushed out
+            // of the versions or the password history.
+            let version_count = async || SmSecretVersion::find_by_secret(&id, &conn).await.len();
+            let count = version_count().await;
+            let revision = get(&id, as_machine(0)).await["vaultEntry"]["revisionDate"].clone();
+            let again = encrypted("newer, encrypted again");
+            let body = json!({"value": again, "valueChanged": false, "vaultPassword": vault(&again, &revision)});
+            assert_eq!(put(&id, body, as_machine(0)).await.unwrap()["vaultEntryChanged"], false);
+            let after = Cipher::find_by_uuid(&cipher.uuid, &conn).await.unwrap();
+            assert_eq!((&after.data, &after.password_history), (&changed.data, &changed.password_history));
+            assert_eq!(version_count().await, count);
+            assert_eq!(SmSecret::find_by_uuid(&id, &conn).await.unwrap().value, new_value);
+            assert_eq!(get(&id, as_owner().await).await["link"]["state"], "synced");
 
             // An earlier value for both
             let versions = get_secret_versions(id.clone(), as_owner().await, db.conn()).await.unwrap().0;

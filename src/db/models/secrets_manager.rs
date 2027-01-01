@@ -1859,6 +1859,18 @@ impl SmSecret {
         .await
     }
 
+    /// All of the organization, also those in the trash.
+    pub async fn count_in(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<i64> {
+        conn.run(move |conn| {
+            sm_secrets::table
+                .filter(sm_secrets::org_uuid.eq(org_uuid))
+                .count()
+                .get_result(conn)
+                .map_res("Error counting secrets")
+        })
+        .await
+    }
+
     /// Also of one in the trash.
     pub async fn org_of(uuid: &SmSecretId, conn: &DbConn) -> Option<OrganizationId> {
         conn.run(move |conn| {
@@ -2219,9 +2231,6 @@ impl SmSecret {
 }
 
 impl SmSecretVersion {
-    /// Older ones are dropped.
-    pub const MAX_PER_SECRET: usize = 10;
-
     /// `secret` is as it is after the change.
     fn new(secret: &SmSecret, replaced: SmSecret, editor: SmEditor) -> Self {
         Self {
@@ -2247,7 +2256,8 @@ impl SmSecretVersion {
             .order(sm_secret_versions::version_date.desc())
             .select(sm_secret_versions::uuid)
             .load(conn)?;
-        for uuid in uuids.iter().skip(Self::MAX_PER_SECRET) {
+        // Older ones are dropped
+        for uuid in uuids.iter().skip(CONFIG.sm_max_secret_versions() as usize) {
             diesel::delete(sm_secret_versions::table.filter(sm_secret_versions::uuid.eq(uuid))).execute(conn)?;
         }
         Ok(())
@@ -3509,7 +3519,7 @@ mod tests {
                 change_value(&own_secret.uuid, &format!("n{i}"), &conn).await;
             }
             let kept = versions(&own_secret.uuid, &conn).await;
-            assert_eq!(kept.len(), SmSecretVersion::MAX_PER_SECRET);
+            assert_eq!(kept.len(), CONFIG.sm_max_secret_versions() as usize);
             assert_eq!((kept[0].as_str(), kept[9].as_str()), ("n10", "n1"));
             assert_eq!(versions(&foreign.uuid, &conn).await, NO_VALUES);
         });
