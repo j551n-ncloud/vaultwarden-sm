@@ -17,7 +17,7 @@ use crate::{
         },
     },
     error::MapResult,
-    util::parse_date,
+    util::{format_date, parse_date},
 };
 
 /// ###############################################################################################################
@@ -474,8 +474,32 @@ pub async fn log_sm_event(
     conn: &DbConn,
 ) {
     if let Some(event) = sm_event(event_type, target, org_id, headers) {
-        event.save(conn).await.unwrap_or_default();
+        save_sm_event(&event, conn).await;
     }
+}
+
+/// For what was done already, so a failure can't undo it. What the event would have said goes to the server log then.
+pub async fn save_sm_event(event: &Event, conn: &DbConn) {
+    if let Err(e) = event.save(conn).await {
+        error!("An event can't be saved: {}. Error: {e:?}", describe_event(event));
+    }
+}
+
+/// Everything an event of the Secrets Manager records. Ids only, it never has names or values.
+fn describe_event(event: &Event) -> String {
+    let ids = [
+        ("organization", event.org_uuid.as_ref().map(ToString::to_string)),
+        ("secret", event.secret_uuid.as_ref().map(ToString::to_string)),
+        ("project", event.project_uuid.as_ref().map(ToString::to_string)),
+        ("machine account", event.service_account_uuid.as_ref().map(ToString::to_string)),
+        ("vault entry", event.cipher_uuid.as_ref().map(ToString::to_string)),
+        ("member", event.org_user_uuid.as_ref().map(ToString::to_string)),
+        ("group", event.group_uuid.as_ref().map(ToString::to_string)),
+        ("acting user", event.act_user_uuid.as_ref().map(ToString::to_string)),
+        ("IP", event.ip_address.clone()),
+    ];
+    let ids: String = ids.into_iter().filter_map(|(name, id)| Some(format!(", {name} {}", id?))).collect();
+    format!("type {} at {}{ids}", event.event_type, format_date(&event.event_date))
 }
 
 /// The event, unless the event log is off.

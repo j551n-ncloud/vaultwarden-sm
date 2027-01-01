@@ -27,6 +27,25 @@ static LIMITER_UNAUTHENTICATED: LazyLock<Limiter> = LazyLock::new(|| {
     )
 });
 
+/// For machine accounts of the Secrets Manager, so that jobs and people can't use up each other's logins.
+static LIMITER_MACHINE_LOGIN: LazyLock<Limiter> = LazyLock::new(|| {
+    let seconds = Duration::from_secs(u64::from(CONFIG.sm_login_ratelimit_seconds()));
+    let burst = NonZeroU32::new(u32::from(CONFIG.sm_login_ratelimit_max_burst()))
+        .expect("Non-zero machine login ratelimit burst");
+    RateLimiter::keyed(
+        Quota::with_period(seconds).expect("Non-zero machine login ratelimit seconds").allow_burst(burst),
+    )
+});
+
+pub fn check_limit_machine_login(ip: &IpAddr) -> Result<(), Error> {
+    match LIMITER_MACHINE_LOGIN.check_key(ip) {
+        Ok(()) => Ok(()),
+        Err(_e) => {
+            err_code!("Too many login requests", 429);
+        }
+    }
+}
+
 pub fn check_limit_unauthenticated(ip: &IpAddr) -> Result<(), Error> {
     match LIMITER_UNAUTHENTICATED.check_key(ip) {
         Ok(()) => Ok(()),

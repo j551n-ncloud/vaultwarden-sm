@@ -773,8 +773,12 @@ async fn api_key_login(
     client_header: &ClientHeaders,
 ) -> JsonResult {
     let ip = &client_header.ip;
-    // Ratelimit the login
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    // Ratelimit the login. Machine accounts have a limit of their own.
+    if data.scope.as_ref() == Some(&AuthMethod::MachineAccount.scope()) {
+        crate::ratelimit::check_limit_machine_login(&ip.ip)?;
+    } else {
+        crate::ratelimit::check_limit_login(&ip.ip)?;
+    }
 
     // Validate scope
     match data.scope.as_ref() {
@@ -938,7 +942,7 @@ async fn machine_account_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) 
     }
 
     let claims = SmLoginJwtClaims::new(&token, account.org_uuid);
-    info!("Machine account {} logged in successfully. IP: {}", account.uuid, ip.ip);
+    info!("Machine account {} logged in successfully. Token: {token_id}. IP: {}", account.uuid, ip.ip);
 
     Ok(Json(json!({
         "access_token": auth::encode_jwt(&claims),

@@ -58,6 +58,8 @@ mod db;
 mod http_client;
 mod mail;
 mod ratelimit;
+#[cfg(all(test, sqlite))]
+mod sm_log_tests;
 mod sso;
 mod sso_client;
 mod storage;
@@ -342,6 +344,10 @@ fn init_logging() -> Result<log::LevelFilter, Error> {
     for (path, level) in levels_override {
         let _ = default_levels.insert(path, level);
     }
+
+    // After the overrides, so that no `LOG_LEVEL` turns it on: Rocket logs the whole body of a request which it can't
+    // read, and that of the Secrets Manager can hold a value
+    default_levels.insert("vaultwarden::api::core::secrets_manager::_", log::LevelFilter::Off);
 
     if Some(&log::LevelFilter::Debug) == default_levels.get("lettre::transport::smtp") {
         println!(
