@@ -410,6 +410,8 @@ pub enum SmUpdate {
     Conflict,
     /// The same for the vault entry it is to be connected to
     EntryConflict,
+    /// The old password of the entry would not fit into its history, which only MySQL limits
+    EntryTooLarge,
     /// The access token of the machine account stopped working during the request
     Unauthorized,
     /// The version to restore doesn't exist anymore, or is of another secret
@@ -1319,6 +1321,7 @@ pub async fn sm_repair_at_start(conn: &DbConn) {
 
 /// For a membership which is deleted. Explicit, since not every connection enforces the foreign keys.
 pub(super) fn delete_entries_of_member(member_uuid: &MembershipId, conn: &mut DbConnInner) {
+    sm_next_statement_read_committed(conn);
     let deleted =
         diesel::delete(sm_user_access_policies::table.filter(sm_user_access_policies::member_uuid.eq(member_uuid)))
             .execute(conn);
@@ -1328,6 +1331,7 @@ pub(super) fn delete_entries_of_member(member_uuid: &MembershipId, conn: &mut Db
 /// The same for a group.
 pub(super) async fn delete_entries_of_group(group_uuid: &GroupId, conn: &DbConn) {
     conn.run(move |conn| {
+        sm_next_statement_read_committed(conn);
         let deleted =
             diesel::delete(sm_group_access_policies::table.filter(sm_group_access_policies::group_uuid.eq(group_uuid)))
                 .execute(conn);
@@ -2782,51 +2786,64 @@ fn delete_organization_data(org_uuid: &OrganizationId, conn: &mut DbConnInner) {
         is_complete &= result.is_ok();
         or_log(result, "Removing the data of an organization");
     };
+    // Each statement at READ COMMITTED, so that it locks only the rows it changes, by their index
     // First off, so that nothing new is written for it from here on
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::update(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))
             .set(sm_organizations::enabled.eq(false))
             .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(sm_access_tokens::table.filter(sm_access_tokens::service_account_uuid.eq_any(account_uuids)))
             .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(
             sm_access_policies::table.filter(sm_access_policies::service_account_uuid.eq_any(account_uuids)),
         )
         .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(diesel::delete(accounts).execute(conn));
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(sm_secret_versions::table.filter(sm_secret_versions::secret_uuid.eq_any(secret_uuids)))
             .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq_any(secret_uuids))).execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(sm_personal_links::table.filter(sm_personal_links::secret_uuid.eq_any(secret_uuids)))
             .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(diesel::delete(secrets).execute(conn));
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(
             sm_user_access_policies::table.filter(sm_user_access_policies::project_uuid.eq_any(project_uuids)),
         )
         .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(
         diesel::delete(
             sm_group_access_policies::table.filter(sm_group_access_policies::project_uuid.eq_any(project_uuids)),
         )
         .execute(conn),
     );
+    sm_next_statement_read_committed(conn);
     remove(diesel::delete(sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid))).execute(conn));
     // The decision last: data which could not be removed stays off, also if the organization stays
     if is_complete {
         let row = sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid));
+        sm_next_statement_read_committed(conn);
         or_log(diesel::delete(row).execute(conn), "Removing the switch of an organization");
     }
 }

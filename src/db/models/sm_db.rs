@@ -226,14 +226,27 @@ pub fn sm_is_sqlite(conn: &DbConnInner) -> bool {
     }
 }
 
+/// MySQL or MariaDB.
+pub fn sm_is_mysql(conn: &DbConnInner) -> bool {
+    match conn {
+        #[cfg(mysql)]
+        DbConnInner::Mysql(_) => true,
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(_) => false,
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => false,
+    }
+}
+
 /// An id of a request body. PostgreSQL refuses a NUL byte in any text, such an id has to look like any other one which
 /// doesn't exist.
 pub fn sm_body_id<'de, D: Deserializer<'de>, T: From<String>>(deserializer: D) -> Result<T, D::Error> {
     String::deserialize(deserializer).map(|id| T::from(id.replace('\0', "\u{fffd}")))
 }
 
-/// For a single statement on our tables which asks a table of the official project, outside of any transaction. MySQL
-/// would lock the rows it reads there with its default isolation.
+/// For a single statement outside of any transaction which deletes or changes rows of ours. With its default isolation,
+/// MySQL would lock more than those rows: the gaps around them, and what a subquery reads, also in a table of the
+/// official project.
 #[cfg_attr(not(mysql), expect(clippy::needless_pass_by_ref_mut, reason = "MySQL runs a statement on it"))]
 pub fn sm_next_statement_read_committed(conn: &mut DbConnInner) {
     match conn {

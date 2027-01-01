@@ -89,7 +89,9 @@ SET @sm_sql = CONCAT('CREATE TABLE IF NOT EXISTS sm_personal_links (
     cipher_uuid CHAR(36) ', @sm_cipher, ' NOT NULL,
     member_uuid CHAR(36) ', @sm_member, ',
     PRIMARY KEY (secret_uuid),
-    FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE
+    FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE,
+    KEY sm_personal_links_cipher_uuid (cipher_uuid),
+    KEY sm_personal_links_member_uuid (member_uuid)
 )');
 PREPARE sm_statement FROM @sm_sql;
 EXECUTE sm_statement;

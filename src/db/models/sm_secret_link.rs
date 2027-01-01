@@ -28,7 +28,7 @@ use super::{
     CipherId, Membership, MembershipId, OrganizationId, UserId,
     cipher::is_blob_value,
     secrets_manager::{SmEditor, SmProjectId, SmSecretId, SmServiceAccountId, SmUpdate, or_log},
-    sm_db::{sm_is_sqlite, sm_lock_cipher, sm_next_statement_read_committed},
+    sm_db::{sm_is_mysql, sm_is_sqlite, sm_lock_cipher, sm_next_statement_read_committed},
 };
 
 const LOGIN: i32 = 1;
@@ -219,6 +219,33 @@ fn password_date(login: &JsonMap) -> Option<NaiveDateTime> {
         Some(date) if !(1000..=9999).contains(&date.year()) => None,
         date => Some(in_milliseconds(date.unwrap_or_default())),
     }
+}
+
+/// The `password_history` of MySQL and MariaDB is a `TEXT`, which takes no more bytes.
+const MYSQL_MAX_HISTORY: usize = 65_535;
+
+/// Leaves as many of the newest entries of the history as fit into `max` bytes, so that the database cuts nothing
+/// silently. Returns `false` if not even the newest one fits.
+fn fit_history(history: &mut Option<String>, max: usize) -> bool {
+    let Some(text) = history else {
+        return true;
+    };
+    if text.len() <= max {
+        return true;
+    }
+    let Ok(Value::Array(mut entries)) = serde_json::from_str(text) else {
+        return false;
+    };
+    // The newest is the first
+    while entries.len() > 1 {
+        entries.pop();
+        let shorter = Value::Array(entries.clone()).to_string();
+        if shorter.len() <= max {
+            *text = shorter;
+            return true;
+        }
+    }
+    false
 }
 
 /// The `data` and `password_history` of a login with a new password.
@@ -551,7 +578,10 @@ impl SmConnection {
         // Later than the one before, so that saving an old copy of the entry over it is always noticed
         let password_date = in_milliseconds(later_than(password_date(&login)));
         let updated_at = later_than(Some(cipher.updated_at));
-        let (data, history) = with_new_password(login, history, change.password, password_date);
+        let (data, mut history) = with_new_password(login, history, change.password, password_date);
+        if sm_is_mysql(conn) && !fit_history(&mut history, MYSQL_MAX_HISTORY) {
+            return Ok(Err(SmUpdate::EntryTooLarge));
+        }
         let changes =
             (ciphers::data.eq(data), ciphers::password_history.eq(history), ciphers::updated_at.eq(updated_at));
         // The official server saves without our lock, so the write itself compares the revision once more. SQLite has
@@ -694,10 +724,12 @@ impl SmSecretLink {
     pub(super) async fn delete_all_by_ciphers(cipher_uuids: &[CipherId], conn: &DbConn) {
         conn.run(move |conn| {
             for cipher_uuid in cipher_uuids {
+                sm_next_statement_read_committed(conn);
                 let deleted =
                     diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
                         .execute(conn);
                 or_log(deleted, "Disconnecting secrets from an entry");
+                sm_next_statement_read_committed(conn);
                 let forgotten =
                     diesel::delete(sm_personal_links::table.filter(sm_personal_links::cipher_uuid.eq(cipher_uuid)))
                         .execute(conn);
@@ -732,6 +764,7 @@ impl SmSecretLink {
         // Also the records of entries which were shared in the meantime, whose connections stay. Without this step a
         // connection which could not be removed keeps its record, and so never counts again.
         if deleted.is_ok() {
+            sm_next_statement_read_committed(conn);
             let forgotten =
                 diesel::delete(sm_personal_links::table.filter(sm_personal_links::member_uuid.eq(member_uuid)))
                     .execute(conn);
@@ -992,6 +1025,22 @@ mod tests {
                 assert!(trashed.entry_in_trash && trashed.vault_entry.is_none(), "{context}");
             }
         }
+    }
+
+    #[test]
+    fn a_history_which_does_not_fit_loses_its_oldest_entries_first() {
+        let history = json!([{"password": "new"}, {"password": "older"}, {"password": "oldest"}]).to_string();
+        let two = json!([{"password": "new"}, {"password": "older"}]).to_string();
+        let one = json!([{"password": "new"}]).to_string();
+        for (max, expected) in [(history.len(), &history), (history.len() - 1, &two), (two.len() - 1, &one)] {
+            let mut fitting = Some(history.clone());
+            assert!(fit_history(&mut fitting, max));
+            assert_eq!(fitting.as_ref(), Some(expected));
+        }
+        assert!(!fit_history(&mut Some(history), one.len() - 1));
+        assert!(fit_history(&mut None, 0));
+        // Nothing can be taken out of a history which can't be read
+        assert!(!fit_history(&mut Some("not a list".to_owned()), 3));
     }
 
     #[test]

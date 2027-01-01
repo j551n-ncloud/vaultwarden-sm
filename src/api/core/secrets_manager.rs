@@ -826,6 +826,9 @@ fn refusal<T>(refused: &SmUpdate) -> ApiResult<T> {
         SmUpdate::EntryConflict => {
             err_code!("The vault entry was changed in the meantime. Get it again and repeat the change.", 409)
         }
+        SmUpdate::EntryTooLarge => {
+            err!("The old password does not fit into the history of the vault entry. Change the password in the vault.")
+        }
         SmUpdate::Unauthorized => err_code!(SM_TOKEN_GONE, 401),
     }
 }

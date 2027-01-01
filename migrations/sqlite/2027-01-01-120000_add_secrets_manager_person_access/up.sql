@@ -39,6 +39,9 @@ CREATE TABLE sm_personal_links (
     member_uuid TEXT
 );
 
+CREATE INDEX sm_personal_links_cipher_uuid ON sm_personal_links (cipher_uuid);
+CREATE INDEX sm_personal_links_member_uuid ON sm_personal_links (member_uuid);
+
 INSERT INTO sm_personal_links (secret_uuid, cipher_uuid, member_uuid)
 SELECT sm_secret_links.secret_uuid, sm_secret_links.cipher_uuid, sm_secret_links.owner_member_uuid
 FROM sm_secret_links, ciphers
