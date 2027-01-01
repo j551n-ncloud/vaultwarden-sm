@@ -1,38 +1,35 @@
-Vaultwarden tries to prevent security issues, but something could always slip through. If you believe you've found a security issue in our application, we encourage you to notify us. We welcome working with you to resolve the issue promptly. Thanks in advance!
+# Security
 
-# Scope
+This repository is an unofficial fork of [Vaultwarden](https://github.com/dani-garcia/vaultwarden). It adds a Secrets Manager.
+One person maintains it.
+It is not associated with Vaultwarden, Bitwarden or Bitwarden, Inc.
 
-Security issues in the current release of Vaultwarden and in the `main` branch (the `testing` image) are in scope. Our [threat model](THREAT_MODEL.md) describes who is trusted with what, what is out of scope, and how we rate severity. Please read it before reporting.
+## Report a security problem
 
-# How to report a security issue
+Do not send a report about the Secrets Manager, or about other changes of this fork, to Vaultwarden or to Bitwarden.
+Report it here:
 
-- Let us know as soon as possible upon discovery of a potential security issue, and we'll make every effort to quickly resolve the issue.
-- Provide us a reasonable amount of time to resolve the issue before any disclosure to the public or a third party. We may publicly disclose the issue before resolving it, if appropriate.
-- Credit goes on the advisory and needs a GitHub account or email address. Only the first report of an issue is credited. Reports of an issue whose fix is already public, from the moment its pull request is opened, are normally not credited.
-- Vaultwarden is an open source project and does not offer rewards.
+1. Open the **Security** tab of this repository on GitHub.
+2. Select **Report a vulnerability**.
 
-Vaultwarden has no hosted service. Test only on instances you run yourself, and make a good-faith effort to avoid privacy violations, destruction of data, and interruption or degradation of other people's servers. Only interact with accounts you own or with the explicit permission of the account holder.
+If GitHub does not show this button, do these steps:
 
-While researching, we'd like to ask you to refrain from:
+1. Open an issue in [vaultwarden-sm-tools](https://github.com/j551n-ncloud/vaultwarden-sm-tools/issues).
+2. Write only "Please contact me about a security problem".
 
-- Denial of service against servers you do not run. You can still report availability issues you reproduce on your own instance, if the threat model rates them.
-- Spamming.
-- Social engineering (including phishing) of Vaultwarden developers, contributors or users.
+CAUTION: Issues are public. Do not write any details of the problem in an issue.
 
-A good report covers one root cause and states the version or commit you tested, the lowest privileges needed, what the attacker gains, any non-default settings, the steps to reproduce it, and whether you ran them or only read the code.
+## What to expect
 
-If you use AI tools, you remain responsible for what you send. Reproduce the issue on your own instance before reporting it, check its scope and severity against our threat model rather than the tool's assessment, and include the requests, responses or logs that show it.
+- One maintainer reads the reports, on a best effort basis.
+- There is no promised time for an answer or for a correction.
+- There is no bounty.
 
-# How to contact us
+Test only on servers that you run yourself, with your own test data.
 
-- You can open a [private vulnerability report](https://github.com/dani-garcia/vaultwarden/security/advisories/new) on GitHub.
-- You can send an ![security-contact](/.github/security-contact.gif) to report a security issue.<br>
-  If you want to send an encrypted email, you can use the following GPG key: `13BB3A34C9E380258CE43D595CB150B31F6426BC`<br>
-  It can be found on several public GPG key servers.<br>
-    - https://keys.openpgp.org/search?q=security%40vaultwarden.org
-    - https://keys.mailvelope.com/pks/lookup?op=get&search=security%40vaultwarden.org
-    - https://pgpkeys.eu/pks/lookup?search=security%40vaultwarden.org&fingerprint=on&op=index
-    - https://keyserver.ubuntu.com/pks/lookup?search=security%40vaultwarden.org&fingerprint=on&op=index
-- You can contact us on Matrix for questions, without vulnerability details: https://matrix.to/#/#vaultwarden:matrix.org (users: `@danig:matrix.org` and/or `@blackdex:matrix.org`).
+## Problems in the original projects
 
-Thank you for helping keep Vaultwarden and our users safe!
+If the problem also exists in the official Vaultwarden, report it there.
+Follow the [security policy of Vaultwarden](https://github.com/dani-garcia/vaultwarden/blob/main/SECURITY.md).
+
+The file [THREAT_MODEL.md](THREAT_MODEL.md) comes from Vaultwarden. It does not cover the Secrets Manager.
