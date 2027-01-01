@@ -588,16 +588,19 @@ impl SmSecretLink {
             .map(|count| count > 0)
     }
 
-    /// For an entry which is deleted for good. Explicit, since not every connection enforces the foreign keys.
+    /// For entries which are deleted for good. Explicit, since not every connection enforces the foreign keys.
     ///
-    /// On the way of deleting an entry of the password manager, so an error is only logged.
-    pub(super) async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) {
+    /// After the deletion in the password manager, and outside of its transactions: an error is only logged. Each entry
+    /// on its own, so that one which fails doesn't keep the connections of the others.
+    pub(super) async fn delete_all_by_ciphers(cipher_uuids: &[CipherId], conn: &DbConn) {
         conn.run(move |conn| {
             if has_tables(conn) {
-                let deleted =
-                    diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
-                        .execute(conn);
-                or_log(deleted, "Disconnecting secrets from an entry");
+                for cipher_uuid in cipher_uuids {
+                    let deleted =
+                        diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
+                            .execute(conn);
+                    or_log(deleted, "Disconnecting secrets from an entry");
+                }
             }
         })
         .await;
@@ -605,7 +608,11 @@ impl SmSecretLink {
 
     /// For somebody who leaves the organization for good. A connection which only doesn't count for a while, see
     /// [`SmConnection::status`], would be back with a later membership, and with it the password they have by then.
+    ///
+    /// Only those made for the membership which is gone: this runs after the removal is committed, and the same person
+    /// can have joined again and connected an entry anew by then.
     pub(super) fn delete_all_to_personal_entries(
+        member_uuid: &MembershipId,
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
         conn: &mut DbConnInner,
@@ -617,6 +624,7 @@ impl SmSecretLink {
         let entries = ciphers::table.filter(ciphers::user_uuid.eq(user_uuid)).select(ciphers::uuid);
         let deleted = diesel::delete(
             sm_secret_links::table
+                .filter(sm_secret_links::owner_member_uuid.eq(member_uuid))
                 .filter(sm_secret_links::secret_uuid.eq_any(secrets))
                 .filter(sm_secret_links::cipher_uuid.eq_any(entries)),
         )
@@ -1784,15 +1792,49 @@ mod tests {
         });
     }
 
+    /// The cleanup for a removed membership runs after the removal, when the person can be back and connected anew.
+    #[test]
+    fn a_late_cleanup_keeps_the_connections_of_a_new_membership() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            conn.run(|c| {
+                c.batch_execute(
+                    "PRAGMA foreign_keys = OFF;
+                    INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, atype, name, data)
+                        VALUES ('own', '2027-01-01', '2027-01-01', 'user', 1, '', '{}');
+                    INSERT INTO sm_secrets (uuid, org_uuid, key, value, note, created_at, updated_at, from_vault)
+                        VALUES ('a', 'org', '', '', '', '2027-01-01', '2027-01-01', 0);
+                    INSERT INTO sm_secret_links
+                            (secret_uuid, cipher_uuid, field, kept_different, known_updated_at, owner_member_uuid)
+                        VALUES ('a', 'own', 'password', 0, '2027-01-01 00:00:00', 'second');",
+                )
+            })
+            .await
+            .unwrap();
+            let clean = async |member: &str| {
+                let member = MembershipId::from(member.to_owned());
+                let (org, user) = (OrganizationId::from("org".to_owned()), UserId::from("user".to_owned()));
+                let secret = SmSecretId::from("a".to_owned());
+                conn.run(move |c| {
+                    SmSecretLink::delete_all_to_personal_entries(&member, &org, &user, c);
+                    SmSecretLink::is_stored(&secret, c).unwrap()
+                })
+                .await
+            };
+            assert!(clean("first").await);
+            assert!(!clean("second").await);
+        });
+    }
+
     #[test]
     fn the_migration_keeps_the_connections_to_own_entries() {
         use diesel::{sql_types::Text, sqlite::SqliteConnection};
         use diesel_migrations::MigrationHarness;
 
         #[derive(diesel::QueryableByName)]
-        struct Owner {
-            #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
-            owner_member_uuid: Option<String>,
+        struct Row {
+            #[diesel(sql_type = Text)]
+            row: String,
         }
 
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
@@ -1803,35 +1845,64 @@ mod tests {
         for migration in &before {
             conn.run_migration(migration).unwrap();
         }
-        // As it is before this migration: an own entry and one of the organization
+        // As it is before this migration: an own entry of a member, one of somebody who isn't one anymore, who has a
+        // membership elsewhere, and one of the organization
         conn.batch_execute(
             "PRAGMA foreign_keys = OFF;
             INSERT INTO users_organizations (uuid, user_uuid, org_uuid, access_all, akey, status, atype)
-                VALUES ('member', 'user', 'org', 0, '', 2, 0);
+                VALUES ('member', 'user', 'org', 0, '', 2, 0), ('elsewhere', 'gone', 'other', 0, '', 2, 0);
             INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, atype, name, data)
                 VALUES ('own', '2027-01-01', '2027-01-01', 'user', NULL, 1, '', '{}'),
+                    ('left', '2027-01-01', '2027-01-01', 'gone', NULL, 1, '', '{}'),
                     ('shared', '2027-01-01', '2027-01-01', NULL, 'org', 1, '', '{}');
             INSERT INTO sm_secrets (uuid, org_uuid, key, value, note, created_at, updated_at, from_vault)
                 VALUES ('a', 'org', '', '', '', '2027-01-01', '2027-01-01', 0),
-                    ('b', 'org', '', '', '', '2027-01-01', '2027-01-01', 0);
-            INSERT INTO sm_secret_links (secret_uuid, cipher_uuid, field, kept_different, known_updated_at)
-                VALUES ('a', 'own', 'password', 0, '2027-01-01'), ('b', 'shared', 'password', 0, '2027-01-01');",
+                    ('b', 'org', '', '', '', '2027-01-01', '2027-01-01', 0),
+                    ('c', 'org', '', '', '', '2027-01-01', '2027-01-01', 0);
+            INSERT INTO sm_secret_links
+                    (secret_uuid, cipher_uuid, field, field_name, kept_different, known_updated_at,
+                     known_password_date, secret_changed_at, secret_changed_by_service_account_uuid,
+                     secret_changed_by_member_uuid)
+                VALUES ('a', 'own', 'password', NULL, 0, '2027-01-01', '2026-01-01', '2026-02-02', 'account', NULL),
+                    ('b', 'left', 'custom', 'name', 1, '2027-01-02', NULL, NULL, NULL, 'editor'),
+                    ('c', 'shared', 'username', NULL, 0, '2027-01-03', NULL, NULL, NULL, NULL);",
         )
         .unwrap();
-        let owners = |conn: &mut SqliteConnection| {
-            let query = diesel::sql_query("SELECT owner_member_uuid FROM sm_secret_links ORDER BY secret_uuid");
-            query.load::<Owner>(conn).map(|rows| rows.into_iter().map(|r| r.owner_member_uuid).collect::<Vec<_>>())
+        let links = |conn: &mut SqliteConnection, owner: &str| {
+            let columns = [
+                "secret_uuid",
+                "cipher_uuid",
+                "field",
+                "field_name",
+                "kept_different",
+                "known_updated_at",
+                "known_password_date",
+                "secret_changed_at",
+                "secret_changed_by_service_account_uuid",
+                "secret_changed_by_member_uuid",
+            ];
+            let all: Vec<String> = columns.iter().map(|column| format!("quote({column})")).collect();
+            let query =
+                format!("SELECT {}{owner} AS row FROM sm_secret_links ORDER BY secret_uuid", all.join(" || ',' || "));
+            let rows = diesel::sql_query(query).load::<Row>(conn);
+            rows.map(|rows| rows.into_iter().map(|r| r.row).collect::<Vec<_>>())
         };
+        let with_owner = " || ',' || quote(owner_member_uuid)";
+        let stored = links(&mut conn, "").unwrap();
+        assert_eq!(stored.len(), 3);
         for migration in &ours {
             conn.run_migration(migration).unwrap();
         }
-        assert_eq!(owners(&mut conn).unwrap(), [Some("member".to_owned()), None]);
+        assert_eq!(links(&mut conn, "").unwrap(), stored);
+        let expected: Vec<String> =
+            stored.iter().zip(["'member'", "NULL", "NULL"]).map(|(row, owner)| format!("{row},{owner}")).collect();
+        assert_eq!(links(&mut conn, with_owner).unwrap(), expected);
         // And back, which takes the column away again
         conn.batch_execute(include_str!(
             "../../../migrations/sqlite/2027-01-01-120000_add_secrets_manager_person_access/down.sql"
         ))
         .unwrap();
-        assert!(owners(&mut conn).is_err());
-        conn.batch_execute("SELECT secret_uuid FROM sm_secret_links").unwrap();
+        assert!(links(&mut conn, with_owner).is_err());
+        assert_eq!(links(&mut conn, "").unwrap(), stored);
     }
 }

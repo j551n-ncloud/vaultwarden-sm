@@ -645,6 +645,7 @@ pub mod test_db {
         pool: Pool<DbConnManager>,
         // Keep the named in-memory database alive across pooled connections.
         _keeper: SqliteConnection,
+        url: String,
         dir: Option<std::path::PathBuf>,
     }
 
@@ -657,6 +658,7 @@ pub mod test_db {
             Self {
                 pool,
                 _keeper: keeper,
+                url,
                 dir: None,
             }
         }
@@ -679,8 +681,14 @@ pub mod test_db {
             Self {
                 pool,
                 _keeper: SqliteConnection::establish(&url).unwrap(),
+                url,
                 dir: Some(dir),
             }
+        }
+
+        /// A connection of its own beside the pool, for what somebody else writes at the same time.
+        pub fn raw(&self) -> SqliteConnection {
+            SqliteConnection::establish(&self.url).unwrap()
         }
 
         /// For routes which are called through Rocket, and get their connection from it.

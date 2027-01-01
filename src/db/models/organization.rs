@@ -1151,7 +1151,7 @@ impl Membership {
                 // Ours, and only after the commit: an error in it can't take the removal back. What stays behind
                 // counts for nobody, since it names a membership which is gone.
                 .inspect(|_| {
-                    SmSecretLink::delete_all_to_personal_entries(&org_uuid, &user_uuid, conn);
+                    SmSecretLink::delete_all_to_personal_entries(&member_uuid, &org_uuid, &user_uuid, conn);
                     secrets_manager::delete_entries_of_member(&member_uuid, conn);
                 })
             })

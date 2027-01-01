@@ -49,7 +49,7 @@ pub use self::secrets_manager::{
     SM_TOKEN_GONE, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor, SmGrantedAccess, SmLinkChange,
     SmListed, SmListing, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret,
     SmSecretChange, SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView,
-    SmServiceAccount, SmServiceAccountId, SmSubject, SmUpdate, sm_groups_enabled, sm_is_supported,
+    SmServiceAccount, SmServiceAccountId, SmSubject, SmUpdate, SmWritten, sm_groups_enabled, sm_is_supported,
     sm_unsupported_error,
 };
 #[cfg(test)]

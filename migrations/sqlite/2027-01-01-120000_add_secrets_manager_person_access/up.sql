@@ -17,8 +17,9 @@ CREATE TABLE sm_group_access_policies (
 CREATE INDEX sm_user_access_policies_project_uuid ON sm_user_access_policies (project_uuid);
 CREATE INDEX sm_group_access_policies_project_uuid ON sm_group_access_policies (project_uuid);
 
--- A connection to a personal entry counts only for the membership it was made for. Those which exist already are of the
--- membership the owner of the entry has now.
+-- A connection to a personal entry counts only for the membership it was made for. Which one that was is not stored for
+-- those which exist already. They get the membership the owner of the entry has in that organization at the moment of
+-- this migration. Without one they get none, and never count.
 ALTER TABLE sm_secret_links ADD COLUMN owner_member_uuid TEXT;
 
 UPDATE sm_secret_links SET owner_member_uuid = (
