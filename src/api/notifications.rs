@@ -357,6 +357,14 @@ pub struct WebSocketUsers {
 }
 
 impl WebSocketUsers {
+    /// What a connection of the user would get from now on.
+    #[cfg(test)]
+    pub fn listen(&self, user_id: &UserId) -> Receiver<Message> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        self.map.entry(user_id.to_string()).or_default().push((uuid::Uuid::new_v4(), sender));
+        receiver
+    }
+
     fn send_update(&self, user_id: &UserId, data: &Bytes) {
         let Some(senders) = self.map.get(user_id.as_ref()).map(|v| v.clone()) else {
             return;

@@ -16,3 +16,15 @@ CREATE TABLE sm_group_access_policies (
 -- The primary keys already cover the lookups by member and group
 CREATE INDEX sm_user_access_policies_project_uuid ON sm_user_access_policies (project_uuid);
 CREATE INDEX sm_group_access_policies_project_uuid ON sm_group_access_policies (project_uuid);
+
+-- A connection to a personal entry counts only for the membership it was made for. Those which exist already are of the
+-- membership the owner of the entry has now.
+ALTER TABLE sm_secret_links ADD COLUMN owner_member_uuid TEXT;
+
+UPDATE sm_secret_links SET owner_member_uuid = (
+    SELECT users_organizations.uuid FROM sm_secrets, ciphers, users_organizations
+    WHERE sm_secrets.uuid = sm_secret_links.secret_uuid
+        AND ciphers.uuid = sm_secret_links.cipher_uuid
+        AND users_organizations.org_uuid = sm_secrets.org_uuid
+        AND users_organizations.user_uuid = ciphers.user_uuid
+);

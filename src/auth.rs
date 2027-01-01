@@ -833,6 +833,7 @@ impl<'r> FromRequest<'r> for SmHeaders {
             principal: SmPrincipal::Machine {
                 service_account_uuid: account.uuid,
                 org_uuid: account.org_uuid,
+                access_token_uuid: access_token.uuid,
             },
             device_type: None,
             ip,

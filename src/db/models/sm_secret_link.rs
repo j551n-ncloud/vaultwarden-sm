@@ -81,6 +81,8 @@ pub struct SmSecretLink {
     secret_changed_at: Option<NaiveDateTime>,
     secret_changed_by_service_account_uuid: Option<SmServiceAccountId>,
     secret_changed_by_member_uuid: Option<MembershipId>,
+    /// For a connection to a personal entry: the membership it was made for. It counts for no other one.
+    owner_member_uuid: Option<MembershipId>,
 }
 
 /// What a connection needs of a cipher.
@@ -90,6 +92,8 @@ pub struct SmLinkedCipher {
     uuid: CipherId,
     updated_at: NaiveDateTime,
     organization_uuid: Option<OrganizationId>,
+    /// Of a personal entry
+    user_uuid: Option<UserId>,
     key: Option<String>,
     atype: i32,
     data: String,
@@ -308,7 +312,8 @@ impl SmConnection {
     ///
     /// `None` if the connection doesn't count, then it has to look like there is none: the entry is in another
     /// organization, or belongs to somebody who isn't an Owner or Admin anymore. The others would see it when that person
-    /// changes a password. It stays stored, the person can get the role back.
+    /// changes a password. It stays stored, the person can get the role back. A connection to a personal entry also never
+    /// counts for another membership than the one it was made for, so not after that person left and joined again.
     pub fn status(&self, secret_org: &OrganizationId) -> Option<SmLinkStatus> {
         let Self {
             link,
@@ -316,8 +321,10 @@ impl SmConnection {
             owner,
         } = self;
         let is_in_same_org = cipher.organization_uuid.as_ref() == Some(secret_org);
-        let is_own_of_admin =
-            cipher.organization_uuid.is_none() && owner.as_ref().is_some_and(Membership::is_secrets_manager_admin);
+        let is_own_of_admin = cipher.organization_uuid.is_none()
+            && owner.as_ref().is_some_and(|owner| {
+                owner.is_secrets_manager_admin() && link.owner_member_uuid.as_ref() == Some(&owner.uuid)
+            });
         if !is_in_same_org && !is_own_of_admin {
             return None;
         }
@@ -423,7 +430,8 @@ impl SmConnection {
     /// Whether it is about the same value, however it is synced.
     pub(super) fn is_to_same_value(&self, other: &SmSecretLink) -> bool {
         let link = &self.link;
-        (&link.cipher_uuid, &link.field, &link.field_name) == (&other.cipher_uuid, &other.field, &other.field_name)
+        (&link.cipher_uuid, &link.field, &link.field_name, &link.owner_member_uuid)
+            == (&other.cipher_uuid, &other.field, &other.field_name, &other.owner_member_uuid)
     }
 
     /// The secret has a new value which the entry doesn't have.
@@ -513,6 +521,7 @@ impl SmSecretLink {
     /// In sync with the cipher as it is now. In a transaction which has written before, so that it stays like this.
     pub(super) fn new(
         secret_uuid: &SmSecretId,
+        secret_org: &OrganizationId,
         request: SmLinkRequest,
         conn: &mut DbConnInner,
     ) -> Result<Result<Self, SmUpdate>, DieselError> {
@@ -523,7 +532,17 @@ impl SmSecretLink {
         if !is_same_revision(cipher.updated_at, request.cipher_revision) {
             return Ok(Err(SmUpdate::EntryConflict));
         }
+        let owner_member_uuid = match &cipher.user_uuid {
+            Some(user_uuid) if cipher.organization_uuid.is_none() => users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(secret_org))
+                .select(users_organizations::uuid)
+                .first(conn)
+                .optional()?,
+            _ => None,
+        };
         Ok(Ok(Self {
+            owner_member_uuid,
             secret_uuid: secret_uuid.clone(),
             cipher_uuid: request.cipher_uuid,
             field: request.field.as_str().to_owned(),
@@ -660,11 +679,13 @@ mod tests {
                 secret_changed_at: None,
                 secret_changed_by_service_account_uuid: None,
                 secret_changed_by_member_uuid: None,
+                owner_member_uuid: None,
             },
             cipher: SmLinkedCipher {
                 uuid: "cipher".to_owned().into(),
                 updated_at: date(BASE),
                 organization_uuid: Some("org".to_owned().into()),
+                user_uuid: None,
                 key: Some("2.key".to_owned()),
                 atype: LOGIN,
                 data: login("password", Some(BASE)),
@@ -695,7 +716,9 @@ mod tests {
     /// Makes it one to a personal entry.
     fn make_personal(connection: &mut SmConnection) {
         connection.cipher.organization_uuid = None;
-        connection.owner = Some(owner());
+        let owner = owner();
+        connection.link.owner_member_uuid = Some(owner.uuid.clone());
+        connection.owner = Some(owner);
     }
 
     #[test]
@@ -1422,6 +1445,15 @@ mod tests {
             assert_eq!(state().await, None);
 
             let mut member = Membership::new(user.uuid, setup.org.clone(), None);
+            // As if the connection was made for this membership, the entry was one of the organization then
+            let owner = member.uuid.clone();
+            conn.run(move |conn| {
+                diesel::update(sm_secret_links::table)
+                    .set(sm_secret_links::owner_member_uuid.eq(Some(owner)))
+                    .execute(conn)
+                    .unwrap();
+            })
+            .await;
             for (role, status, counts) in [
                 (MembershipType::Owner, MembershipStatus::Confirmed, true),
                 (MembershipType::Manager, MembershipStatus::Confirmed, false),
@@ -1750,5 +1782,56 @@ mod tests {
             assert!(!stored().await.may_change_vault);
             assert_eq!(replace(Some(true), None).await, Ok(on.version()));
         });
+    }
+
+    #[test]
+    fn the_migration_keeps_the_connections_to_own_entries() {
+        use diesel::{sql_types::Text, sqlite::SqliteConnection};
+        use diesel_migrations::MigrationHarness;
+
+        #[derive(diesel::QueryableByName)]
+        struct Owner {
+            #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+            owner_member_uuid: Option<String>,
+        }
+
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        // Also makes the table which lists the migrations
+        let all = conn.pending_migrations(crate::db::sqlite_migrations::MIGRATIONS).unwrap();
+        let (before, ours): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|m| m.name().version().to_string().as_str() < "20270101120000");
+        for migration in &before {
+            conn.run_migration(migration).unwrap();
+        }
+        // As it is before this migration: an own entry and one of the organization
+        conn.batch_execute(
+            "PRAGMA foreign_keys = OFF;
+            INSERT INTO users_organizations (uuid, user_uuid, org_uuid, access_all, akey, status, atype)
+                VALUES ('member', 'user', 'org', 0, '', 2, 0);
+            INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, atype, name, data)
+                VALUES ('own', '2027-01-01', '2027-01-01', 'user', NULL, 1, '', '{}'),
+                    ('shared', '2027-01-01', '2027-01-01', NULL, 'org', 1, '', '{}');
+            INSERT INTO sm_secrets (uuid, org_uuid, key, value, note, created_at, updated_at, from_vault)
+                VALUES ('a', 'org', '', '', '', '2027-01-01', '2027-01-01', 0),
+                    ('b', 'org', '', '', '', '2027-01-01', '2027-01-01', 0);
+            INSERT INTO sm_secret_links (secret_uuid, cipher_uuid, field, kept_different, known_updated_at)
+                VALUES ('a', 'own', 'password', 0, '2027-01-01'), ('b', 'shared', 'password', 0, '2027-01-01');",
+        )
+        .unwrap();
+        let owners = |conn: &mut SqliteConnection| {
+            let query = diesel::sql_query("SELECT owner_member_uuid FROM sm_secret_links ORDER BY secret_uuid");
+            query.load::<Owner>(conn).map(|rows| rows.into_iter().map(|r| r.owner_member_uuid).collect::<Vec<_>>())
+        };
+        for migration in &ours {
+            conn.run_migration(migration).unwrap();
+        }
+        assert_eq!(owners(&mut conn).unwrap(), [Some("member".to_owned()), None]);
+        // And back, which takes the column away again
+        conn.batch_execute(include_str!(
+            "../../../migrations/sqlite/2027-01-01-120000_add_secrets_manager_person_access/down.sql"
+        ))
+        .unwrap();
+        assert!(owners(&mut conn).is_err());
+        conn.batch_execute("SELECT secret_uuid FROM sm_secret_links").unwrap();
     }
 }

@@ -27,10 +27,10 @@ use crate::{
         DbConn,
         models::{
             Cipher, CipherAccessScope, CipherId, Event, EventPosition, EventType, GroupId, MembershipId,
-            OrganizationId, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor, SmConnection,
-            SmGrantedAccess, SmLinkChange, SmLinkField, SmLinkRequest, SmLinkStatus, SmListed, SmListing, SmPrincipal,
-            SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId,
-            SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView, SmServiceAccount,
+            OrganizationId, SM_TOKEN_GONE, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor,
+            SmConnection, SmGrantedAccess, SmLinkChange, SmLinkField, SmLinkRequest, SmLinkStatus, SmListed, SmListing,
+            SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange,
+            SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView, SmServiceAccount,
             SmServiceAccountId, SmSubject, SmUpdate, SmVaultPassword, User, UserId, sm_groups_enabled, sm_is_supported,
             sm_unsupported_error,
         },
@@ -744,6 +744,7 @@ fn check_update(result: &SmUpdate) -> EmptyResult {
         SmUpdate::EntryConflict => {
             err_code!("The vault entry was changed in the meantime. Get it again and repeat the change.", 409)
         }
+        SmUpdate::Unauthorized => err_code!(SM_TOKEN_GONE, 401),
     }
 }
 
@@ -1174,10 +1175,12 @@ struct PersonPolicyData<T> {
     granted_id: T,
     read: bool,
     write: bool,
+    /// Ours: the group name or member email the client showed, not stored
+    expected_name: Option<String>,
 }
 
 /// Whether the members and groups are of the organization is checked when they are saved.
-fn check_project_policies(data: ProjectPoliciesData) -> ApiResult<SmProjectAccess> {
+fn check_project_policies(data: ProjectPoliciesData) -> ApiResult<(SmProjectAccess, HashMap<SmSubject, String>)> {
     let members = data.user_granted_policy_requests;
     let groups = data.group_granted_policy_requests;
     check_count(members.len() + groups.len())?;
@@ -1186,18 +1189,22 @@ fn check_project_policies(data: ProjectPoliciesData) -> ApiResult<SmProjectAcces
     }
     let requests = members
         .into_iter()
-        .map(|r| (SmSubject::Member(r.granted_id), r.read, r.write))
-        .chain(groups.into_iter().map(|r| (SmSubject::Group(r.granted_id), r.read, r.write)));
+        .map(|r| (SmSubject::Member(r.granted_id), r.read, r.write, r.expected_name))
+        .chain(groups.into_iter().map(|r| (SmSubject::Group(r.granted_id), r.read, r.write, r.expected_name)));
     let mut access = SmProjectAccess::default();
-    for (subject, read, write) in requests {
+    let mut expected_names = HashMap::new();
+    for (subject, read, write, expected_name) in requests {
         if !read {
             err!("Resources must be granted read access")
+        }
+        if let Some(name) = expected_name {
+            expected_names.insert(subject.clone(), name);
         }
         if access.entries.insert(subject, write).is_some() {
             err!("Resources must be unique")
         }
     }
-    Ok(access)
+    Ok((access, expected_names))
 }
 
 fn project_policies_json(access: &SmProjectAccess) -> Json<Value> {
@@ -1259,13 +1266,14 @@ async fn put_project_policies(
     let project = managed_project(&project_id, &headers, &conn).await?;
     let mut data = data.into_inner();
     let known = data.last_known_access_version.take();
-    let access = check_project_policies(data)?;
+    let (access, expected_names) = check_project_policies(data)?;
     // Saved with the entries: without its event no access changes
     let event_of = |subject: &SmSubject| {
         let target = SmEventTarget::ProjectAccess(&project.uuid, subject);
         sm_event(EventType::ProjectAccessChanged, target, &project.org_uuid, &headers)
     };
-    let replaced = access.replace(SmActor::Of(&headers.principal), &project, known, event_of, &conn).await?;
+    let actor = SmActor::Of(&headers.principal);
+    let replaced = access.replace(actor, &project, known, expected_names, event_of, &conn).await?;
     let before = match replaced {
         Ok(before) => before,
         Err(SmUpdate::Conflict) => {
@@ -1687,11 +1695,9 @@ mod tests {
 
             cipher.fields = fields("new");
             cipher.save(&conn).await.unwrap();
+            let machine = SmPrincipal::test_machine(&account.uuid, &org, &conn).await;
             let as_machine = || SmHeaders {
-                principal: SmPrincipal::Machine {
-                    service_account_uuid: account.uuid.clone(),
-                    org_uuid: org.clone(),
-                },
+                principal: machine.clone(),
                 device_type: None,
                 ip: ClientIp {
                     ip: "127.0.0.1".parse().unwrap(),
@@ -1853,7 +1859,7 @@ mod tests {
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let project = SmProject::new(org.clone(), encrypted("project"));
             project.insert(SmActor::Unchecked, &conn).await.unwrap();
-            let mut machines = Vec::new();
+            let (mut machines, mut account_ids) = (Vec::new(), Vec::new());
             for (can_write, may_change_vault) in [(true, true), (true, false), (false, true)] {
                 let mut account = SmServiceAccount::new(org.clone(), encrypted("machine"));
                 account.may_change_vault = may_change_vault;
@@ -1863,13 +1869,11 @@ mod tests {
                     can_write,
                 };
                 account.insert(SmActor::Unchecked, &[policy], &conn).await.unwrap();
-                machines.push(account.uuid);
+                machines.push(SmPrincipal::test_machine(&account.uuid, &org, &conn).await);
+                account_ids.push(account.uuid);
             }
             let as_machine = |i: usize| SmHeaders {
-                principal: SmPrincipal::Machine {
-                    service_account_uuid: machines[i].clone(),
-                    org_uuid: org.clone(),
-                },
+                principal: machines[i].clone(),
                 device_type: None,
                 ip: ClientIp {
                     ip: "127.0.0.1".parse().unwrap(),
@@ -1988,7 +1992,7 @@ mod tests {
             assert_eq!((&json["vaultEntryChanged"], &json["connected"]), (&json!(false), &json!(true)));
             let link = get(&id, as_owner().await).await["link"].clone();
             assert_eq!(link["state"], "secretChanged");
-            assert_eq!(link["secretChangedByServiceAccountId"], *machines[1]);
+            assert_eq!(link["secretChangedByServiceAccountId"], *account_ids[1]);
             assert_eq!(put(&free, body.clone(), as_machine(0)).await.unwrap()["vaultEntryChanged"], false);
             // Only with a new value
             assert_eq!(put(&id, body, as_machine(0)).await.unwrap()["vaultEntryChanged"], false);
@@ -2111,7 +2115,7 @@ mod tests {
         async fn give(project: &SmProject, entries: &[(SmSubject, bool)], conn: &DbConn) {
             let mut access = SmProjectAccess::find(project, conn).await;
             access.entries.extend(entries.iter().cloned());
-            access.replace(SmActor::Unchecked, project, None, |_| None, conn).await.unwrap().unwrap();
+            access.replace(SmActor::Unchecked, project, None, HashMap::new(), |_| None, conn).await.unwrap().unwrap();
         }
 
         fn of(member: &Membership) -> SmSubject {
@@ -2989,7 +2993,11 @@ mod tests {
                         let access = SmProjectAccess {
                             entries: level.iter().map(|write| (of(&member), *write)).collect(),
                         };
-                        access.replace(SmActor::Unchecked, project, None, |_| None, &conn).await.unwrap().unwrap();
+                        access
+                            .replace(SmActor::Unchecked, project, None, HashMap::new(), |_| None, &conn)
+                            .await
+                            .unwrap()
+                            .unwrap();
                     }
                 };
                 let move_to_b = || SmSecretChange {
@@ -3086,7 +3094,7 @@ mod tests {
                 let access = SmProjectAccess {
                     entries: std::iter::once((of(&admin), true)).collect(),
                 };
-                let replaced = access.replace(actor, &project, None, |_| None, &conn).await.unwrap();
+                let replaced = access.replace(actor, &project, None, HashMap::new(), |_| None, &conn).await.unwrap();
                 assert_eq!(replaced, Err(SmUpdate::Gone));
 
                 let other = SmServiceAccount::new(org.clone(), encrypted("other"));
@@ -3256,6 +3264,325 @@ mod tests {
                 .await;
                 let deleted = SmProject::delete(SmActor::Unchecked, &[project], &conn).await.unwrap();
                 assert_eq!(deleted.1, HashSet::from([member.user_uuid.clone()]));
+            });
+        }
+
+        const CHANGED: &str = "The access was changed in the meantime. Get it again and repeat the change.";
+
+        #[test]
+        fn the_names_the_client_showed_are_checked() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let org = test_db::organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let mut invited = person(&org, MembershipType::User, &conn).await;
+                invited.status = MembershipStatus::Invited as i32;
+                invited.save(&conn).await.unwrap();
+                let team = group(&org, &[], &conn).await;
+                let project = project(&org, &conn).await;
+                let email = async |m: &Membership| User::find_by_uuid(&m.user_uuid, &conn).await.unwrap().email;
+                let (member_email, invited_email) = (email(&member).await, email(&invited).await);
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+                let put = async |name: &Value, invited_name: &Value, group_name: &Value| {
+                    let body = data(json!({
+                        "userGrantedPolicyRequests": [
+                            {"grantedId": member.uuid, "read": true, "write": true, "expectedName": name},
+                            {"grantedId": invited.uuid, "read": true, "write": false, "expectedName": invited_name},
+                        ],
+                        "groupGrantedPolicyRequests": [
+                            {"grantedId": team.uuid, "read": true, "write": false, "expectedName": group_name},
+                        ],
+                    }));
+                    let headers = headers(&admin, &conn).await;
+                    put_project_policies(project.uuid.clone(), body, headers, db.conn(), nt()).await
+                };
+                let good = (json!(member_email), json!(invited_email), json!("group"));
+                let none = Value::Null;
+                let other = json!("somebody@example.com");
+                for (a, b, c) in [
+                    (&other, &good.1, &good.2),
+                    (&good.0, &other, &good.2),
+                    (&good.0, &good.1, &json!("Group")),
+                    (&good.0, &good.1, &json!("group ")),
+                    (&good.0, &good.1, &json!("")),
+                    // The email of the other one
+                    (&good.1, &good.0, &good.2),
+                ] {
+                    refused(put(a, b, c).await, CHANGED);
+                }
+                assert_eq!(SmProjectAccess::find(&project, &conn).await, SmProjectAccess::default());
+
+                let saved = put(&json!(member_email.to_uppercase()), &good.1, &good.2).await.unwrap().0;
+                // Not stored and no part of the version
+                let mut without = put(&none, &none, &none).await.unwrap().0;
+                assert_eq!(without, saved);
+                without["accessVersion"].take();
+                assert!(!without.to_string().contains("expectedName"));
+
+                // A rename which changes no access is noticed too
+                let mut renamed = Group::find_by_uuid_and_org(&team.uuid, &org, &conn).await.unwrap();
+                renamed.name = "renamed".into();
+                renamed.save(&conn).await.unwrap();
+                refused(put(&good.0, &good.1, &good.2).await, CHANGED);
+                put(&good.0, &good.1, &json!("renamed")).await.unwrap();
+            });
+        }
+
+        #[test]
+        fn a_machine_whose_token_stopped_working_writes_nothing() {
+            test_db::run(async |db| {
+                support_the_secrets_manager();
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let project = project(&org, &conn).await;
+                let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
+                let policy = SmAccessPolicy {
+                    service_account_uuid: account.uuid.clone(),
+                    project_uuid: project.uuid.clone(),
+                    can_write: true,
+                };
+                assert!(account.insert(SmActor::Unchecked, &[policy], &conn).await.unwrap());
+                let secret = secret(&project, &conn).await;
+                let id = &secret.uuid;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+
+                for (way, sql) in [
+                    ("revoked", "DELETE FROM sm_access_tokens"),
+                    ("expired", "UPDATE sm_access_tokens SET expires_at = '2000-01-01 00:00:00'"),
+                    ("other account", "UPDATE sm_access_tokens SET service_account_uuid = 'other'"),
+                ] {
+                    execute("PRAGMA foreign_keys = OFF", &conn).await;
+                    // The request has passed the guard, then the token stops working
+                    let machine = SmPrincipal::test_machine(&account.uuid, &org, &conn).await;
+                    let as_machine = || SmHeaders {
+                        principal: machine.clone(),
+                        device_type: None,
+                        ip: ClientIp {
+                            ip: "127.0.0.1".parse().unwrap(),
+                        },
+                    };
+                    execute(sql, &conn).await;
+                    let before = stored(&secret, &conn).await;
+
+                    let gone = |result: ApiResult<()>| {
+                        let error = result.expect_err(way);
+                        assert_eq!((error.get_code(), error.message()), (401, SM_TOKEN_GONE), "{way}");
+                    };
+                    let new = json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                        "projectIds": [project.uuid]});
+                    gone(post_secret(org.clone(), data(new), as_machine(), db.conn()).await.map(drop));
+                    let change = data(json!({"value": encrypted("changed")}));
+                    gone(put_secret(id.clone(), change, as_machine(), db.conn(), nt()).await.map(drop));
+                    let version = data(json!({"versionId": version_of(&secret, &conn).await}));
+                    let restored = restore_secret_version(id.clone(), version, as_machine(), db.conn(), nt()).await;
+                    gone(restored.map(drop));
+                    gone(delete_secrets(Json(vec![id.clone()]), as_machine(), db.conn()).await.map(drop));
+                    gone(delete_secrets(Json(Vec::new()), as_machine(), db.conn()).await.map(drop));
+                    assert!(stored(&secret, &conn).await == before, "{way}");
+                }
+
+                // The account is gone, its rows are not
+                let machine = SmPrincipal::test_machine(&account.uuid, &org, &conn).await;
+                execute("DELETE FROM sm_service_accounts", &conn).await;
+                let new = SmSecret::new(org, Some(project.uuid), "k".into(), "v".into(), "n".into());
+                let inserted = new.insert(SmActor::Of(&machine), None, &conn).await.unwrap();
+                assert_eq!(inserted, SmUpdate::Unauthorized);
+            });
+        }
+
+        #[test]
+        fn restoring_nothing_needs_write_access_too() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let reader = person(&org, MembershipType::User, &conn).await;
+                let writer = person(&org, MembershipType::User, &conn).await;
+                let outsider = person(&org, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                give(&project, &[(of(&reader), false), (of(&writer), true)], &conn).await;
+                let restore = async |member: &Membership| {
+                    let headers = headers(member, &conn).await;
+                    restore_secrets(org.clone(), Json(Vec::new()), headers, db.conn()).await
+                };
+                for member in [&reader, &outsider] {
+                    assert_eq!(restore(member).await.expect_err("refused").get_code(), 404);
+                }
+                restore(&writer).await.unwrap();
+                restore(&admin).await.unwrap();
+            });
+        }
+
+        /// The own entry of a person counts only for the membership which connected it.
+        #[test]
+        fn a_connection_to_an_own_entry_ends_with_the_membership() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let project = project(&org, &conn).await;
+                let mut cipher = entry(None, None, &conn).await;
+                cipher.user_uuid = Some(admin.user_uuid.clone());
+                cipher.save(&conn).await.unwrap();
+                let post = async |member: &Membership| {
+                    let body = json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                        "projectIds": [project.uuid], "link": link_to(&cipher)});
+                    post_secret(org.clone(), data(body), sm(member, &conn).await, db.conn()).await.unwrap().0
+                };
+                let created = post(&admin).await;
+                let id: SmSecretId = serde_json::from_value(created["id"].clone()).unwrap();
+                let link = async |member: &Membership| {
+                    get_secret(id.clone(), sm(member, &conn).await, db.conn()).await.unwrap().0["link"].clone()
+                };
+                assert_eq!(link(&admin).await["cipherId"], json!(cipher.uuid));
+
+                // The removal of the connection fails, the removal of the member doesn't
+                execute(
+                    "CREATE TRIGGER keep_links BEFORE DELETE ON sm_secret_links
+                     BEGIN SELECT RAISE(ABORT, 'no'); END",
+                    &conn,
+                )
+                .await;
+                Membership::find_by_uuid(&admin.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                execute("DROP TRIGGER keep_links", &conn).await;
+                assert!(SmConnection::find_by_secret(&id, &conn).await.is_some());
+
+                // The same user joins again
+                let mut again = Membership::new(admin.user_uuid.clone(), org.clone(), None);
+                again.atype = MembershipType::Owner as i32;
+                again.status = MembershipStatus::Confirmed as i32;
+                again.save(&conn).await.unwrap();
+                assert_eq!(link(&again).await, Value::Null);
+                let listed = get_secrets(org.clone(), sm(&again, &conn).await, db.conn()).await.unwrap().0;
+                assert_eq!(
+                    (&listed["secrets"][0]["link"], &listed["secrets"][0]["outdated"]),
+                    (&Value::Null, &json!(false))
+                );
+                // Nor after a change of the secret, which keeps the connection stored
+                let rocket = rocket_with_notify();
+                let nt = rocket::State::get(&rocket).unwrap();
+                let change = data(json!({"value": encrypted("changed")}));
+                put_secret(id.clone(), change, sm(&again, &conn).await, db.conn(), nt).await.unwrap();
+                assert_eq!(link(&again).await, Value::Null);
+
+                // Connecting it again is a new connection
+                let change = data(json!({"link": link_to(&cipher)}));
+                put_secret(id.clone(), change, sm(&again, &conn).await, db.conn(), nt).await.unwrap();
+                assert_eq!(link(&again).await["cipherId"], json!(cipher.uuid));
+            });
+        }
+
+        /// Our removal is no part of the official one, so not even an error which ends the transaction stops it.
+        #[test]
+        fn removing_a_member_survives_an_error_which_ends_the_transaction() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let project = project(&org, &conn).await;
+                let mut cipher = entry(None, None, &conn).await;
+                cipher.user_uuid = Some(admin.user_uuid.clone());
+                cipher.save(&conn).await.unwrap();
+                let body = json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                    "projectIds": [project.uuid], "link": link_to(&cipher)});
+                post_secret(org.clone(), data(body), sm(&admin, &conn).await, db.conn()).await.unwrap();
+                execute(
+                    "CREATE TRIGGER keep_links BEFORE DELETE ON sm_secret_links
+                     BEGIN SELECT RAISE(ROLLBACK, 'no'); END",
+                    &conn,
+                )
+                .await;
+                Membership::find_by_uuid(&admin.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                assert!(Membership::find_by_uuid(&admin.uuid, &conn).await.is_none());
+            });
+        }
+
+        #[test]
+        fn the_password_manager_deletes_without_any_table_of_ours() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let org = test_db::organization(&conn).await;
+                let member = person(&org.uuid, MembershipType::User, &conn).await;
+                let stays = person(&org.uuid, MembershipType::User, &conn).await;
+                let team = group(&org.uuid, &[&member], &conn).await;
+                let cipher = entry(Some(&org.uuid), None, &conn).await;
+                let other = entry(Some(&org.uuid), None, &conn).await;
+                execute(
+                    "PRAGMA foreign_keys = ON;
+                    DROP TABLE sm_secret_versions; DROP TABLE sm_secret_links; DROP TABLE sm_access_tokens;
+                    DROP TABLE sm_access_policies; DROP TABLE sm_user_access_policies;
+                    DROP TABLE sm_group_access_policies; DROP TABLE sm_secrets; DROP TABLE sm_projects;
+                    DROP TABLE sm_service_accounts;",
+                    &conn,
+                )
+                .await;
+
+                cipher.delete(&conn).await.unwrap();
+                Cipher::purge_organization(&org.uuid, &conn).await.unwrap();
+                assert!(Cipher::find_by_uuid(&other.uuid, &conn).await.is_none());
+                team.delete(&org.uuid, &conn).await.unwrap();
+                Membership::find_by_uuid(&member.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                User::find_by_uuid(&stays.user_uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                let uuid = org.uuid.clone();
+                org.delete(&conn).await.unwrap();
+                assert!(Organization::find_by_uuid(&uuid, &conn).await.is_none());
+            });
+        }
+
+        /// What the update type of each message which arrived is.
+        fn received(messages: &mut tokio::sync::mpsc::Receiver<rocket_ws::Message>) -> Vec<i64> {
+            std::iter::from_fn(|| messages.try_recv().ok())
+                .map(|message| {
+                    let data = message.into_data();
+                    // The length comes first, its last byte is the one without the high bit
+                    let start = data.iter().position(|byte| byte & 0x80 == 0).unwrap() + 1;
+                    let value = rmpv::decode::read_value(&mut &data[start..]).unwrap();
+                    let argument = value[4][0].as_map().unwrap();
+                    argument.iter().find(|(key, _)| key.as_str() == Some("Type")).unwrap().1.as_i64().unwrap()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_change_of_access_tells_the_member_to_sync() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let bystander = person(&org, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || -> Notify<'_> { rocket::State::get(&rocket).unwrap() };
+                let mut to_member = nt().listen(&member.user_uuid);
+                let mut to_bystander = nt().listen(&bystander.user_uuid);
+                let put = async |write: Option<bool>| {
+                    let entries: Vec<Value> =
+                        write.iter().map(|w| json!({"grantedId": member.uuid, "read": true, "write": w})).collect();
+                    let body = data(json!({"userGrantedPolicyRequests": entries, "groupGrantedPolicyRequests": []}));
+                    let headers = headers(&admin, &conn).await;
+                    put_project_policies(project.uuid.clone(), body, headers, db.conn(), nt()).await.unwrap();
+                };
+                let sync = vec![UpdateType::SyncVault as i64];
+                for (write, expected) in [
+                    (Some(false), sync.clone()),
+                    (Some(false), vec![]),
+                    (Some(true), sync.clone()),
+                    (None, sync.clone()),
+                    (Some(false), sync.clone()),
+                ] {
+                    put(write).await;
+                    assert_eq!(received(&mut to_member), expected, "{write:?}");
+                }
+                let headers = headers(&admin, &conn).await;
+                delete_projects(Json(vec![project.uuid.clone()]), headers, db.conn(), nt()).await.unwrap();
+                assert_eq!(received(&mut to_member), sync);
+                assert_eq!(received(&mut to_bystander), Vec::<i64>::new());
             });
         }
 
