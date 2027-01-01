@@ -36,16 +36,18 @@ UPDATE sm_secret_links SET owner_member_uuid = (
 CREATE TABLE sm_personal_links (
     secret_uuid TEXT NOT NULL PRIMARY KEY REFERENCES sm_secrets (uuid) ON DELETE CASCADE,
     cipher_uuid TEXT NOT NULL,
+    user_uuid   TEXT NOT NULL,
     member_uuid TEXT
 );
 
 CREATE INDEX sm_personal_links_cipher_uuid ON sm_personal_links (cipher_uuid);
 CREATE INDEX sm_personal_links_member_uuid ON sm_personal_links (member_uuid);
 
-INSERT INTO sm_personal_links (secret_uuid, cipher_uuid, member_uuid)
-SELECT sm_secret_links.secret_uuid, sm_secret_links.cipher_uuid, sm_secret_links.owner_member_uuid
+INSERT INTO sm_personal_links (secret_uuid, cipher_uuid, user_uuid, member_uuid)
+SELECT sm_secret_links.secret_uuid, sm_secret_links.cipher_uuid, ciphers.user_uuid, sm_secret_links.owner_member_uuid
 FROM sm_secret_links, ciphers
-WHERE ciphers.uuid = sm_secret_links.cipher_uuid AND ciphers.organization_uuid IS NULL;
+WHERE ciphers.uuid = sm_secret_links.cipher_uuid AND ciphers.organization_uuid IS NULL
+    AND ciphers.user_uuid IS NOT NULL;
 
 -- What was decided for an organization about the Secrets Manager: on or off, when, and by which membership (NULL for this
 -- migration and the start of the server). Without a row nothing was decided yet, and it is off.

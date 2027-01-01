@@ -474,6 +474,7 @@ table! {
     sm_personal_links (secret_uuid) {
         secret_uuid -> Text,
         cipher_uuid -> Text,
+        user_uuid -> Text,
         member_uuid -> Nullable<Text>,
     }
 }

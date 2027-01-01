@@ -50,8 +50,8 @@ pub use self::secrets_manager::{
     SM_TOKEN_GONE, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor, SmGrantedAccess, SmLinkChange,
     SmListed, SmListing, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret,
     SmSecretChange, SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView,
-    SmServiceAccount, SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmWritten, sm_groups_enabled,
-    sm_repair_at_start,
+    SmServiceAccount, SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmWritten, sm_check_schema,
+    sm_groups_enabled, sm_repair_at_start,
 };
 #[cfg(test)]
 pub use self::secrets_manager::{SmEditor, test_flag as secrets_manager_test_flag};

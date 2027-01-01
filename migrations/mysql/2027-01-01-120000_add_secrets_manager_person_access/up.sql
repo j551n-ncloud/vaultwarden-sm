@@ -87,6 +87,7 @@ DEALLOCATE PREPARE sm_statement;
 SET @sm_sql = CONCAT('CREATE TABLE IF NOT EXISTS sm_personal_links (
     secret_uuid CHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     cipher_uuid CHAR(36) ', @sm_cipher, ' NOT NULL,
+    user_uuid   CHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     member_uuid CHAR(36) ', @sm_member, ',
     PRIMARY KEY (secret_uuid),
     FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE,

@@ -90,7 +90,17 @@ async fn main() -> Result<(), Error> {
     let pool = create_db_pool().await;
     // Before anybody is served
     match pool.get().await {
-        Ok(conn) => db::models::sm_repair_at_start(&conn).await,
+        Ok(conn) => {
+            if let Err(e) = db::models::sm_check_schema(&conn).await {
+                error!(
+                    "Secrets Manager: this database was made by a development build of this server and its tables \
+                     don't fit. Start with another database, or restore the backup from before that build. \
+                     Database error: {e}"
+                );
+                exit(1);
+            }
+            db::models::sm_repair_at_start(&conn).await;
+        }
         Err(e) => error!("Secrets Manager: no database connection for the repair at start: {e}"),
     }
     schedule_jobs(pool.clone());

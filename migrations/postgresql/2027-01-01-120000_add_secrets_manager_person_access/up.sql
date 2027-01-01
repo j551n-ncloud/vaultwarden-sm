@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS sm_secret_links (
 CREATE TABLE IF NOT EXISTS sm_personal_links (
     secret_uuid VARCHAR(36) NOT NULL,
     cipher_uuid VARCHAR(40) NOT NULL,
+    user_uuid   VARCHAR(40) NOT NULL,
     member_uuid VARCHAR(40),
     PRIMARY KEY (secret_uuid),
     FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE

@@ -91,12 +91,15 @@ pub struct SmSecretLink {
 
 /// Which membership a connection to a personal entry was made for, `None` if it never counts. Stored on its own, since
 /// the released image of this fork rewrites connections without their `owner_member_uuid`, see [`SmSecretLink::repair`].
-/// It stays when the entry is shared into the organization, so that one which was left behind stays so.
+/// It stays when the entry is shared into the organization, so that one which was left behind stays so. The start of the
+/// server removes it then if its user left the organization, who can't have shared it after that.
 #[derive(Clone, Queryable, Selectable, Insertable)]
 #[diesel(table_name = sm_personal_links)]
 pub struct SmPersonalLink {
     secret_uuid: SmSecretId,
     cipher_uuid: CipherId,
+    /// Whose entry it was then, which the entry itself doesn't tell anymore once it is shared
+    user_uuid: UserId,
     member_uuid: Option<MembershipId>,
 }
 
@@ -651,14 +654,17 @@ impl SmSecretLink {
     pub(super) fn connect(&self, conn: &mut DbConnInner) -> Result<(), DieselError> {
         self.store(conn)?;
         SmPersonalLink::forget(&self.secret_uuid, conn)?;
-        let is_personal: bool = select(exists(
-            ciphers::table.filter(ciphers::uuid.eq(&self.cipher_uuid)).filter(ciphers::organization_uuid.is_null()),
-        ))
-        .get_result(conn)?;
-        if is_personal {
+        let owner: Option<Option<UserId>> = ciphers::table
+            .filter(ciphers::uuid.eq(&self.cipher_uuid))
+            .filter(ciphers::organization_uuid.is_null())
+            .select(ciphers::user_uuid)
+            .first(conn)
+            .optional()?;
+        if let Some(Some(user_uuid)) = owner {
             SmPersonalLink {
                 secret_uuid: self.secret_uuid.clone(),
                 cipher_uuid: self.cipher_uuid.clone(),
+                user_uuid,
                 member_uuid: self.owner_member_uuid.clone(),
             }
             .insert(conn)?;
@@ -810,6 +816,7 @@ impl SmSecretLink {
                 SmPersonalLink {
                     secret_uuid: link.secret_uuid.clone(),
                     cipher_uuid: link.cipher_uuid.clone(),
+                    user_uuid: user_uuid.clone(),
                     member_uuid: current.clone(),
                 }
                 .insert(conn)?;
@@ -2196,6 +2203,30 @@ mod tests {
                     assert_eq!(state(&never.uuid, &org, &conn).await, None);
                     assert_eq!(owner_of(&never.uuid, &conn).await, None);
                 }
+            }
+        });
+    }
+
+    /// Shared while the connection counted, then the official image removed the membership.
+    #[test]
+    fn a_shared_entry_counts_after_its_sharer_was_removed_by_another_image() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::sm_organization(&conn).await.uuid;
+            let (member, cipher, secret) = own_connection(&org, &conn).await;
+            share(&cipher, &org, &conn).await;
+            // Only the row of the membership, nothing of ours runs
+            let uuid = member.uuid.clone();
+            conn.run(move |c| {
+                diesel::delete(users_organizations::table.filter(users_organizations::uuid.eq(uuid)))
+                    .execute(c)
+                    .unwrap();
+            })
+            .await;
+            for _start in 0..2 {
+                sm_repair_at_start(&conn).await;
+                assert_eq!(state(&secret.uuid, &org, &conn).await, Some(SmLinkState::Synced));
+                assert_eq!(owner_of(&secret.uuid, &conn).await, None);
             }
         });
     }

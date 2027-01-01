@@ -212,9 +212,10 @@ impl SmSwitch {
         principal: &SmPrincipal,
         org_uuid: &OrganizationId,
         enabled: bool,
-        event: Option<Event>,
+        mut event: Option<Event>,
         conn: &DbConn,
     ) -> ApiResult<SmSwitched> {
+        let is_logged = event.is_some();
         let mut is_event_failed = false;
         let failed = &mut is_event_failed;
         let switched = conn
@@ -238,8 +239,12 @@ impl SmSwitch {
                     if decided.is_none() && !enabled {
                         return Ok(SmSwitched::Unchanged);
                     }
-                    if let Some(event) = &event
-                        && let Err(e) = diesel::insert_into(event::table).values(event).execute(conn)
+                    // Dated under the lock, so that it is listed after what was read before the switch
+                    if let Some(event) = &mut event
+                        && let Err(e) = {
+                            event.event_date = Utc::now().naive_utc();
+                            diesel::insert_into(event::table).values(&*event).execute(conn)
+                        }
                     {
                         *failed = true;
                         return Err(e);
@@ -258,7 +263,21 @@ impl SmSwitch {
                     format!("The event of the Secrets Manager switch can't be saved, so nothing is changed: {e:#?}");
                 err_code!("The event log can't be written right now. Try again.", log, 503)
             }
-            switched => switched.map_err(|e| e.into_error("Error saving the Secrets Manager switch")),
+            switched => {
+                // Without the event log, which is off by default, the server log is the only trace
+                if !is_logged
+                    && matches!(switched, Ok(SmSwitched::Done(_)))
+                    && let SmPrincipal::User(user_uuid) = principal
+                {
+                    let state = if enabled {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    info!("Secrets Manager: switched {state} for the organization {org_uuid} by the user {user_uuid}");
+                }
+                switched.map_err(|e| e.into_error("Error saving the Secrets Manager switch"))
+            }
         }
     }
 
@@ -1264,11 +1283,17 @@ fn sweep(conn: &mut DbConnInner) {
         .execute(conn),
         "Removing records without a connection",
     );
+    // An entry of the organization has no owner. Its record can still name a membership which is gone. Was the entry
+    // shared while that one counted, the person has no membership now and the connection counts like any other. Who left
+    // and joined again may have shared it since, so that one stays as it is, as does a record without a membership.
+    let shared = || ciphers::table.filter(ciphers::organization_uuid.is_not_null()).select(ciphers::uuid);
+    forget_records_of_shared_entries(conn);
     sm_next_statement_read_committed(conn);
     // Such a record stays, as one for a connection which never counts
     removed(
         diesel::update(
             sm_personal_links::table
+                .filter(sm_personal_links::cipher_uuid.ne_all(shared()))
                 .filter(sm_personal_links::member_uuid.is_not_null())
                 .filter(sm_personal_links::member_uuid.assume_not_null().ne_all(members())),
         )
@@ -1276,6 +1301,40 @@ fn sweep(conn: &mut DbConnInner) {
         .execute(conn),
         "Marking connections of members who are gone",
     );
+}
+
+/// See its place in [`sweep`].
+fn forget_records_of_shared_entries(conn: &mut DbConnInner) {
+    let members = users_organizations::table.select(users_organizations::uuid);
+    let shared = ciphers::table.filter(ciphers::organization_uuid.is_not_null()).select(ciphers::uuid);
+    sm_next_statement_read_committed(conn);
+    let found: Vec<(SmSecretId, OrganizationId, UserId)> = or_log(
+        sm_personal_links::table
+            .inner_join(sm_secrets::table.on(sm_secrets::uuid.eq(sm_personal_links::secret_uuid)))
+            .filter(sm_personal_links::member_uuid.is_not_null())
+            .filter(sm_personal_links::member_uuid.assume_not_null().ne_all(members))
+            .filter(sm_personal_links::cipher_uuid.eq_any(shared))
+            .select((sm_personal_links::secret_uuid, sm_secrets::org_uuid, sm_personal_links::user_uuid))
+            .load(conn),
+        "Looking for the records of shared entries",
+    );
+    for (secret_uuid, org_uuid, user_uuid) in found {
+        sm_next_statement_read_committed(conn);
+        let is_member: QueryResult<bool> = select(exists(
+            users_organizations::table
+                .filter(users_organizations::org_uuid.eq(&org_uuid))
+                .filter(users_organizations::user_uuid.eq(&user_uuid))
+                .select(users_organizations::uuid),
+        ))
+        .get_result(conn);
+        // On an error it stays, the next start tries again
+        if or_log(is_member.map(|is_member| Some(!is_member)), "Looking for a member") == Some(true) {
+            let forgotten =
+                diesel::delete(sm_personal_links::table.filter(sm_personal_links::secret_uuid.eq(&secret_uuid)))
+                    .execute(conn);
+            or_log(forgotten, "Forgetting the record of a shared entry");
+        }
+    }
 }
 
 /// Switches on every organization which nothing was decided about and which has a project, a secret, also one in the
@@ -1297,6 +1356,32 @@ fn switch_on_what_is_used(conn: &mut DbConnInner) -> QueryResult<()> {
         SmSwitch::new(org_uuid, true, None).store(conn)?;
     }
     Ok(())
+}
+
+/// The migration of the person access changed while it was not released, and a database which ran an earlier form of it
+/// is not brought up to date. Finds that at the start, before a request fails with an error of the database. The error is
+/// the one of the database. `Ok` also if the database can't be asked at all.
+pub async fn sm_check_schema(conn: &DbConn) -> Result<(), String> {
+    const COLUMNS: [&str; 5] = [
+        "SELECT member_uuid, project_uuid, can_write FROM sm_user_access_policies",
+        "SELECT group_uuid, project_uuid, can_write FROM sm_group_access_policies",
+        "SELECT owner_member_uuid FROM sm_secret_links",
+        "SELECT secret_uuid, cipher_uuid, user_uuid, member_uuid FROM sm_personal_links",
+        "SELECT org_uuid, enabled, changed_at, changed_by_member_uuid FROM sm_organizations",
+    ];
+    conn.run(|conn| {
+        for query in COLUMNS {
+            if let Err(e) = diesel::sql_query(format!("{query} WHERE 1 = 0")).execute(conn) {
+                // Only if the database answers otherwise, so that an outage isn't taken for an old schema
+                return match diesel::sql_query("SELECT uuid FROM users WHERE 1 = 0").execute(conn) {
+                    Ok(_) => Err(e.to_string()),
+                    Err(_) => Ok(()),
+                };
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// At each start of the server, for what happened while another image ran on this database: the official one, or the
@@ -2856,7 +2941,7 @@ mod tests {
 
     use super::*;
     use crate::db::{
-        models::{EventPosition, EventType, Organization, User},
+        models::{EventPosition, EventType, Group, Organization, User},
         test_db,
     };
 
@@ -3003,7 +3088,34 @@ mod tests {
             "../../../migrations/sqlite/2027-01-01-120000_add_secrets_manager_person_access/down.sql"
         ))
         .unwrap();
-        assert!(diesel::sql_query("SELECT org_uuid FROM sm_organizations").load::<Row>(&mut conn).is_err());
+        // Everything the migration added is gone
+        for gone in [
+            "SELECT 1 FROM sm_organizations",
+            "SELECT 1 FROM sm_personal_links",
+            "SELECT 1 FROM sm_user_access_policies",
+            "SELECT 1 FROM sm_group_access_policies",
+            "SELECT owner_member_uuid FROM sm_secret_links",
+        ] {
+            assert!(diesel::sql_query(gone).execute(&mut conn).is_err(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn the_start_finds_a_schema_of_a_development_build() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            assert_eq!(sm_check_schema(&conn).await, Ok(()));
+            // As the first form of the switch had it
+            conn.run(|c| {
+                c.batch_execute(
+                    "DROP TABLE sm_organizations;
+                    CREATE TABLE sm_organizations (org_uuid TEXT NOT NULL PRIMARY KEY, enabled_at DATETIME NOT NULL);",
+                )
+            })
+            .await
+            .unwrap();
+            assert!(sm_check_schema(&conn).await.unwrap_err().contains("enabled"));
+        });
     }
 
     /// No official delete runs through our new tables, and the start removes what such a delete left behind.
@@ -3028,6 +3140,26 @@ mod tests {
                 })
                 .await;
             }
+            // Of a member and a group which exist
+            let member = test_db::member(&conn, &kept, MembershipType::User, &[]).await.1;
+            let mut group = Group::new(kept.clone(), "Group".into(), false, None);
+            group.save(&conn).await.unwrap();
+            let (member_uuid, group_uuid, org_uuid) = (member.uuid.clone(), group.uuid, kept.clone());
+            let living = conn
+                .run(move |c| {
+                    let project: SmProjectId = sm_projects::table
+                        .filter(sm_projects::org_uuid.eq(org_uuid))
+                        .select(sm_projects::uuid)
+                        .first(c)
+                        .unwrap();
+                    c.batch_execute(&format!(
+                        "INSERT INTO sm_user_access_policies VALUES ('{member_uuid}', '{0}', 1);
+                        INSERT INTO sm_group_access_policies VALUES ('{group_uuid}', '{0}', 1);",
+                        project.0
+                    ))
+                })
+                .await;
+            living.unwrap();
             let rows = async |table: &str| {
                 let query = format!("(SELECT COUNT(*) FROM {table})");
                 conn.run(move |c| {
@@ -3053,7 +3185,7 @@ mod tests {
                 assert_eq!(rows(table).await, 1, "{table}");
             }
             for table in ["sm_user_access_policies", "sm_group_access_policies"] {
-                assert_eq!(rows(table).await, 0, "{table}");
+                assert_eq!(rows(table).await, 1, "{table}");
             }
             assert_eq!(decision(&kept, &conn).await, Some((false, None)));
         });
@@ -4153,9 +4285,12 @@ mod tests {
                     .unwrap()
             })
             .await;
+            let started = Utc::now().naive_utc();
             let set = async |enabled: bool| {
                 let mut event = Event::new(EventType::SecretsManagerSwitched as i32, None);
                 event.org_uuid = Some(org_uuid.clone());
+                // Built before the lock was there, which the stored date must not show
+                event.event_date = NaiveDateTime::default();
                 let switched = SmSwitch::set(&owner, &org_uuid, enabled, Some(event), &conn).await.unwrap();
                 (matches!(switched, SmSwitched::Done(_)), Event::count_by_org(&org_uuid, &conn).await)
             };
@@ -4170,6 +4305,8 @@ mod tests {
             assert_eq!(set(true).await, (false, 1));
             assert_eq!(set(false).await, (true, 2));
             assert_eq!(decision(&org_uuid, &conn).await, by_owner(false));
+            let dates: Vec<NaiveDateTime> = conn.run(|c| event::table.select(event::event_date).load(c).unwrap()).await;
+            assert!(dates.iter().all(|date| *date >= started), "{dates:?}");
             // A new value for one which was stored stays that way at the next start
             project(&org_uuid, &conn).await;
             sm_repair_at_start(&conn).await;
