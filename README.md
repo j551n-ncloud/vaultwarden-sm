@@ -25,6 +25,27 @@ This project is not associated with Vaultwarden, Bitwarden or Bitwarden, Inc.
 The Secrets Manager is an implementation of our own. It does not contain code from the commercial modules of Bitwarden.
 This fork does not support the official `bws` tool of Bitwarden. Use `vwsm`.
 
+## Switch on the Secrets Manager
+
+The Secrets Manager is off for a new organization.
+Only an Owner can switch it on or off, for one organization at a time.
+There is no server setting for it.
+
+1. Sign in to the web vault as an Owner of the organization.
+2. Open "Secrets Manager".
+3. Click the button that switches it on.
+
+To switch it on with `vwsm`, run `vwsm admin enable <org>`.
+To switch it off with `vwsm`, run `vwsm admin disable <org>`.
+
+CAUTION: When it is off, the machine accounts of the organization cannot sign in or read secrets.
+
+While it is off, all other paths of the Secrets Manager answer 404 for the organization.
+The server deletes nothing.
+All data is available again after an Owner switches it on.
+
+An update needs no step: the server switches it on for each organization that already has a project, secret or machine account.
+
 ## Versions
 
 | Part | Base |
@@ -37,7 +58,7 @@ The branch `secrets-manager` contains the changes. Its base is the official vers
 ## Limits
 
 - The Secrets Manager operates only with SQLite. With MySQL or PostgreSQL, it is off. The password vault then operates as usual.
-- Only Owners and Admins of an organization can use the Secrets Manager. Other members and groups have no access.
+- Only Owners and Admins of an organization manage the Secrets Manager. Other members and groups get access per project.
 - An access token contains the key of the organization. Use a separate organization for machines.
 - No independent expert has examined the security of the code.
 

@@ -1,4 +1,7 @@
 //! The Secrets Manager API, proof of concept. The paths and models follow the AGPL controllers of Bitwarden's server.
+//!
+//! Each organization switches it on for itself, with the only two paths which are ours alone and answer while it is off.
+//! All others answer 404 for such an organization, like for one which doesn't exist.
 //! Not supported yet: importing and exporting, and other databases than SQLite.
 //!
 //! Ref: <https://github.com/bitwarden/server/tree/main/src/Api/SecretsManager/Controllers>
@@ -12,6 +15,7 @@ use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use rocket::{
     Data, Request, Route,
     form::FromForm,
+    http::Status,
     route::{Handler, Outcome},
     serde::json::Json,
 };
@@ -31,8 +35,8 @@ use crate::{
             SmConnection, SmGrantedAccess, SmLinkChange, SmLinkField, SmLinkRequest, SmLinkStatus, SmListed, SmListing,
             SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange,
             SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView, SmServiceAccount,
-            SmServiceAccountId, SmSubject, SmUpdate, SmVaultPassword, SmWritten, User, UserId, sm_groups_enabled,
-            sm_is_supported, sm_unsupported_error,
+            SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmVaultPassword, SmWritten, User, UserId,
+            sm_groups_enabled, sm_is_supported, sm_unsupported_error,
         },
     },
     error::MapResult,
@@ -43,7 +47,7 @@ pub fn routes() -> Vec<Route> {
     routes_with(sm_is_supported())
 }
 
-/// Without the tables every endpoint only answers why it doesn't work.
+/// Without the tables every endpoint but the switch only answers why it doesn't work.
 fn routes_with(supported: bool) -> Vec<Route> {
     let mut routes = routes![
         get_projects,
@@ -74,12 +78,28 @@ fn routes_with(supported: bool) -> Vec<Route> {
         get_project_policies,
         put_project_policies,
     ];
+    let mut switch = routes![get_switch, put_switch];
     if !supported {
         for route in &mut routes {
             route.handler = Box::new(Unsupported);
         }
+        for route in &mut switch {
+            route.handler = Box::new(NoSuchPath);
+        }
     }
+    routes.append(&mut switch);
     routes
+}
+
+/// Nothing can be switched on without the tables, so the switch is like a path which doesn't exist.
+#[derive(Clone)]
+struct NoSuchPath;
+
+#[rocket::async_trait]
+impl Handler for NoSuchPath {
+    async fn handle<'r>(&self, _: &'r Request<'_>, _: Data<'r>) -> Outcome<'r> {
+        Outcome::Error(Status::NotFound)
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +117,59 @@ macro_rules! not_found {
     ($log:expr) => {
         err_code!("Resource not found.", $log, 404)
     };
+}
+
+/// An organization which is off has no paths. Only needed where nothing else asks what the principal may do there.
+async fn check_on(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    if !SmSwitch::is_on(org_id, conn).await {
+        not_found!("The Secrets Manager is off for the organization")
+    }
+    Ok(())
+}
+
+/// A bulk route is like a path which doesn't exist while nothing is on, and if all it is about is off. `orgs` are
+/// those of the entries which exist. Otherwise the entries of organizations which are off are refused like missing ones.
+async fn check_bulk(orgs: &[OrganizationId], conn: &DbConn) -> EmptyResult {
+    let mut is_on = orgs.is_empty() && SmSwitch::is_any_on(conn).await;
+    for org_id in orgs {
+        is_on = is_on || SmSwitch::is_on(org_id, conn).await;
+    }
+    if !is_on {
+        not_found!("The Secrets Manager is off for all of these entries")
+    }
+    Ok(())
+}
+
+#[get("/organizations/<org_id>/secrets-manager")]
+async fn get_switch(org_id: OrganizationId, headers: SmHeaders, conn: DbConn) -> JsonResult {
+    let Some(enabled) = SmSwitch::read(&headers.principal, &org_id, &conn).await? else {
+        not_found!("Not an Admin or Owner of the organization")
+    };
+    Ok(Json(json!({"enabled": enabled})))
+}
+
+#[derive(Deserialize)]
+struct SwitchData {
+    enabled: bool,
+}
+
+/// Only an Owner. Nothing is deleted when it goes off.
+#[put("/organizations/<org_id>/secrets-manager", data = "<data>")]
+async fn put_switch(
+    org_id: OrganizationId,
+    data: Json<SwitchData>,
+    headers: SmHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let enabled = data.enabled;
+    let event = sm_event(EventType::SecretsManagerSwitched, SmEventTarget::Organization, &org_id, &headers);
+    match SmSwitch::set(&headers.principal, &org_id, enabled, event, &conn).await? {
+        SmSwitched::Refused => not_found!("Not an Owner of the organization"),
+        SmSwitched::Unchanged => {}
+        SmSwitched::Done(members) => sync_people(members.into_iter().collect(), &conn, &nt).await,
+    }
+    Ok(Json(json!({"enabled": enabled})))
 }
 
 /// The server can't read the values, but it can refuse one which clearly isn't encrypted.
@@ -173,6 +246,7 @@ struct NameData {
 
 #[get("/organizations/<org_id>/projects")]
 async fn get_projects(org_id: OrganizationId, headers: SmHeaders, conn: DbConn) -> JsonResult {
+    check_on(&org_id, &conn).await?;
     if !headers.principal.belongs_to(&org_id, &conn).await {
         return Ok(list(&[]));
     }
@@ -225,11 +299,14 @@ async fn put_project(project_id: SmProjectId, data: Json<NameData>, headers: Hea
 #[post("/projects/delete", data = "<ids>")]
 async fn delete_projects(ids: Json<Vec<SmProjectId>>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let headers = SmHeaders::from(headers);
-    let mut allowed = Vec::new();
+    let mut found = Vec::new();
     for id in unique_ids(&ids)? {
-        if let Some(project) = SmProject::find_by_uuid(id, &conn).await
-            && headers.principal.is_admin_of(&project.org_uuid, &conn).await
-        {
+        found.extend(SmProject::find_by_uuid(id, &conn).await);
+    }
+    check_bulk(&found.iter().map(|project| project.org_uuid.clone()).collect::<Vec<_>>(), &conn).await?;
+    let mut allowed = Vec::new();
+    for project in found {
+        if headers.principal.is_admin_of(&project.org_uuid, &conn).await {
             allowed.push(project);
         }
     }
@@ -323,6 +400,7 @@ async fn list_secrets(
 
 #[get("/organizations/<org_id>/secrets")]
 async fn get_secrets(org_id: OrganizationId, headers: SmHeaders, conn: DbConn) -> JsonResult {
+    check_on(&org_id, &conn).await?;
     list_secrets(&headers.principal, &org_id, SmListed::All, &conn).await
 }
 
@@ -593,15 +671,20 @@ async fn log_secret_event(
 /// too long, they fail: the event log has to tell about every value which left the server.
 async fn log_secret_read(secret: &SmSecret, headers: &SmHeaders, conn: &DbConn) -> EmptyResult {
     let target = SmEventTarget::Secret(&secret.uuid);
-    if let Err(error) = try_log_sm_event(EventType::SecretRetrieved, target, &secret.org_uuid, headers, conn).await {
-        let log = format!("The event of a read can't be saved, so nothing is handed out: {error:#?}");
-        err_code!("The event log can't be written right now. Try again.", log, 503)
+    match try_log_sm_event(EventType::SecretRetrieved, target, &secret.org_uuid, headers, conn).await {
+        Ok(true) => Ok(()),
+        // Switched off since the secret was read
+        Ok(false) => not_found!("The Secrets Manager is off for the organization"),
+        Err(error) => {
+            let log = format!("The event of a read can't be saved, so nothing is handed out: {error:#?}");
+            err_code!("The event log can't be written right now. Try again.", log, 503)
+        }
     }
-    Ok(())
 }
 
 #[post("/organizations/<org_id>/secrets", data = "<data>")]
 async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: SmHeaders, conn: DbConn) -> JsonResult {
+    check_on(&org_id, &conn).await?;
     let data = data.into_inner();
     let (project_id, access) = target_project(data.project_ids.unwrap_or_default(), &org_id, &headers, &conn).await?;
     check_encrypted(&data.key, 1000, "Key")?;
@@ -765,8 +848,13 @@ fn refusal<T>(refused: &SmUpdate) -> ApiResult<T> {
 /// Moves secrets to the trash, see [`restore_secrets`] for the way back.
 #[post("/secrets/delete", data = "<ids>")]
 async fn delete_secrets(ids: Json<Vec<SmSecretId>>, headers: SmHeaders, conn: DbConn) -> JsonResult {
-    let mut allowed = Vec::new();
-    for id in unique_ids(&ids)? {
+    let (mut orgs, mut allowed) = (Vec::new(), Vec::new());
+    let ids_once = unique_ids(&ids)?;
+    for id in &ids_once {
+        orgs.extend(SmSecret::org_of(id, &conn).await);
+    }
+    check_bulk(&orgs, &conn).await?;
+    for id in ids_once {
         if let Some(secret) = SmSecret::find_by_uuid(id, &conn).await
             && headers.principal.access_to_secret(&secret, &conn).await.write
         {
@@ -988,11 +1076,14 @@ async fn put_service_account(
 #[post("/service-accounts/delete", data = "<ids>")]
 async fn delete_service_accounts(ids: Json<Vec<SmServiceAccountId>>, headers: Headers, conn: DbConn) -> JsonResult {
     let headers = SmHeaders::from(headers);
-    let mut allowed = Vec::new();
+    let mut found = Vec::new();
     for id in unique_ids(&ids)? {
-        if let Some(account) = SmServiceAccount::find_by_uuid(id, &conn).await
-            && headers.principal.is_admin_of(&account.org_uuid, &conn).await
-        {
+        found.extend(SmServiceAccount::find_by_uuid(id, &conn).await);
+    }
+    check_bulk(&found.iter().map(|account| account.org_uuid.clone()).collect::<Vec<_>>(), &conn).await?;
+    let mut allowed = Vec::new();
+    for account in found {
+        if headers.principal.is_admin_of(&account.org_uuid, &conn).await {
             allowed.push(account);
         }
     }
@@ -1422,7 +1513,7 @@ mod tests {
     fn the_trash_tells_the_project_a_secret_returns_to() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let projects = ["used", "kept", "deleted"].map(|name| SmProject::new(org.clone(), encrypted(name)));
             let [used, kept, deleted] = &projects;
@@ -1481,7 +1572,7 @@ mod tests {
     fn restoring_a_version_checks_the_known_revision() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let secret = SmSecret::new(org.clone(), None, encrypted("key"), encrypted("first"), encrypted("note"));
             secret.insert(SmActor::Unchecked, None, &conn).await.unwrap();
@@ -1527,7 +1618,7 @@ mod tests {
     fn the_access_has_a_version_for_the_next_change() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let project = SmProject::new(org.clone(), encrypted("project"));
             project.insert(SmActor::Unchecked, &conn).await.unwrap();
@@ -1592,16 +1683,380 @@ mod tests {
     }
 
     #[test]
-    fn every_endpoint_tells_when_the_database_is_not_supported() {
+    fn every_endpoint_tells_when_the_database_is_not_supported_and_the_switch_is_no_path() {
         let routes = routes_with(false);
-        assert_eq!(routes.len(), 27);
+        assert_eq!(routes.len(), 29);
         let requests: Vec<_> = routes.iter().map(|r| (r.method, r.uri.path().replace(['<', '>'], ""))).collect();
         let client = rocket::local::blocking::Client::untracked(rocket_with_notify().mount("/", routes)).unwrap();
         for (method, path) in requests {
             let response = client.req(method, path.clone()).dispatch();
+            if path.ends_with("/secrets-manager") {
+                assert_eq!(response.status().code, 404, "{method} {path}");
+                continue;
+            }
             assert_eq!(response.status().code, 400, "{method} {path}");
             assert!(response.into_string().unwrap().contains("only available with a SQLite database"));
         }
+    }
+
+    #[cfg(sqlite)]
+    fn code_of<T>(result: ApiResult<T>) -> u16 {
+        result.map_or_else(|e| e.get_code(), |_| 200)
+    }
+
+    #[cfg(sqlite)]
+    fn body<T: serde::de::DeserializeOwned>(value: Value) -> Json<T> {
+        Json(serde_json::from_value(value).unwrap())
+    }
+
+    /// Every route, for a person and for a machine account with a token from before.
+    #[cfg(sqlite)]
+    #[test]
+    fn every_route_of_an_organization_which_is_off_answers_404_and_writes_nothing() {
+        test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+            let conn = db.conn();
+            let rocket = rocket_with_notify();
+            let nt = rocket::State::get(&rocket).unwrap();
+            let org = test_db::sm_organization(&conn).await.uuid;
+            let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
+            let member = test_db::member(&conn, &org, MembershipType::User, &[]).await.1;
+            let project = SmProject::new(org.clone(), encrypted("project"));
+            project.insert(SmActor::Unchecked, &conn).await.unwrap();
+            let entries = SmProjectAccess {
+                entries: HashMap::from([(SmSubject::Member(member.uuid.clone()), true)]),
+            };
+            let replaced =
+                entries.replace(SmActor::Unchecked, &project, None, HashMap::new(), |_| None, &conn).await.unwrap();
+            assert!(replaced.is_ok());
+            let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
+            let policy = SmAccessPolicy {
+                service_account_uuid: account.uuid.clone(),
+                project_uuid: project.uuid.clone(),
+                can_write: true,
+            };
+            account.insert(SmActor::Unchecked, &[policy], &conn).await.unwrap();
+            let machine = SmPrincipal::test_machine(&account.uuid, &org, &conn).await;
+            let token = SmAccessToken::find_by_service_account(&account.uuid, &conn).await[0].uuid.clone();
+            let secret = |value: &str| {
+                SmSecret::new(org.clone(), Some(project.uuid.clone()), encrypted("k"), encrypted(value), encrypted("n"))
+            };
+            let (mut live, trashed) = (secret("one"), secret("two"));
+            live.insert(SmActor::Unchecked, None, &conn).await.unwrap();
+            trashed.insert(SmActor::Unchecked, None, &conn).await.unwrap();
+            let change = SmSecretChange {
+                value: Some(encrypted("newer")),
+                ..SmSecretChange::default()
+            };
+            live.update(SmActor::Unchecked, change, SmEditor::default(), &conn).await.unwrap();
+            let version = SmSecretVersion::find_by_secret(&live.uuid, &conn).await[0].uuid.clone();
+            SmSecret::trash(SmActor::Unchecked, std::slice::from_ref(&trashed), &conn).await.unwrap();
+
+            let ip = || ClientIp {
+                ip: "127.0.0.1".parse().unwrap(),
+            };
+            let person = async |member: &Membership| SmHeaders::from(headers(member, &conn).await);
+            let as_machine = || SmHeaders {
+                principal: machine.clone(),
+                device_type: None,
+                ip: ip(),
+            };
+            let new_secret = || {
+                json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                    "projectIds": [project.uuid]})
+            };
+            let named = || json!({"name": encrypted("x")});
+            let stored = async || {
+                (
+                    SmProject::find_by_org(&org, &conn).await.into_iter().map(|p| p.name).collect::<Vec<_>>(),
+                    SmSecret::find_by_uuid(&live.uuid, &conn).await.unwrap().value,
+                    SmSecretInfo::find_trashed_by_org(&org, &conn).await.len(),
+                    SmServiceAccount::find_by_org(&org, &conn).await.into_iter().map(|a| a.name).collect::<Vec<_>>(),
+                    SmAccessToken::find_by_service_account(&account.uuid, &conn).await.len(),
+                    SmProjectAccess::find(&project, &conn).await.version(),
+                    SmGrantedAccess::find(&account.uuid, &conn).await.unwrap().version(),
+                    Event::count_by_org(&org, &conn).await,
+                )
+            };
+
+            SmSwitch::test_set(&org, false, &conn).await;
+            let before = stored().await;
+            let (project_id, secret_id, account_id, org_id) = (&project.uuid, &live.uuid, &account.uuid, &org);
+            let mut codes = Vec::new();
+            for who in [person(&owner).await, person(&member).await, as_machine()] {
+                let again = || SmHeaders {
+                    principal: who.principal.clone(),
+                    device_type: who.device_type,
+                    ip: ip(),
+                };
+                codes.extend([
+                    ("projects", code_of(get_projects(org_id.clone(), again(), db.conn()).await)),
+                    ("secrets", code_of(get_secrets(org_id.clone(), again(), db.conn()).await)),
+                    ("project secrets", code_of(get_project_secrets(project_id.clone(), again(), db.conn()).await)),
+                    ("secret", code_of(get_secret(secret_id.clone(), again(), db.conn()).await)),
+                    ("versions", code_of(get_secret_versions(secret_id.clone(), again(), db.conn()).await)),
+                    ("new secret", code_of(post_secret(org_id.clone(), body(new_secret()), again(), db.conn()).await)),
+                    // Also before anything about the request itself is said
+                    (
+                        "bad new secret",
+                        code_of(
+                            post_secret(
+                                org_id.clone(),
+                                body(json!({"key": "", "value": "", "note": "",
+                                "projectIds": [project_id, project_id]})),
+                                again(),
+                                db.conn(),
+                            )
+                            .await,
+                        ),
+                    ),
+                    (
+                        "change secret",
+                        code_of(
+                            put_secret(
+                                secret_id.clone(),
+                                body(json!({"value": encrypted("x")})),
+                                again(),
+                                db.conn(),
+                                nt,
+                            )
+                            .await,
+                        ),
+                    ),
+                    (
+                        "restore version",
+                        code_of(
+                            restore_secret_version(
+                                secret_id.clone(),
+                                body(json!({"versionId": version})),
+                                again(),
+                                db.conn(),
+                                nt,
+                            )
+                            .await,
+                        ),
+                    ),
+                    ("delete secrets", code_of(delete_secrets(body(json!([secret_id])), again(), db.conn()).await)),
+                    ("delete trashed", code_of(delete_secrets(body(json!([trashed.uuid])), again(), db.conn()).await)),
+                ]);
+            }
+            for who in [&owner, &member] {
+                let current = async || headers(who, &conn).await;
+                let trash = json!([{"id": trashed.uuid, "revisionDate": "2027-01-01T00:00:00Z"}]);
+                let access = json!({"userGrantedPolicyRequests": [], "groupGrantedPolicyRequests": []});
+                let granted = json!({"projectGrantedPolicyRequests": []});
+                let new_token = json!({"name": encrypted("t"), "encryptedPayload": encrypted("p"),
+                    "key": encrypted("k")});
+                let range = SmEventRange {
+                    start: None,
+                    end: None,
+                    continuation_token: None,
+                };
+                codes.extend([
+                    (
+                        "new project",
+                        code_of(post_project(org_id.clone(), body(named()), current().await, db.conn()).await),
+                    ),
+                    (
+                        "rename project",
+                        code_of(put_project(project_id.clone(), body(named()), current().await, db.conn()).await),
+                    ),
+                    (
+                        "delete projects",
+                        code_of(delete_projects(body(json!([project_id])), current().await, db.conn(), nt).await),
+                    ),
+                    ("trash", code_of(get_trash(org_id.clone(), current().await, db.conn()).await)),
+                    (
+                        "restore",
+                        code_of(
+                            restore_secrets(org_id.clone(), body(json!([trashed.uuid])), current().await, db.conn())
+                                .await,
+                        ),
+                    ),
+                    (
+                        "empty trash",
+                        code_of(empty_trash(org_id.clone(), body(trash), current().await, db.conn()).await),
+                    ),
+                    ("accounts", code_of(get_service_accounts(org_id.clone(), current().await, db.conn()).await)),
+                    (
+                        "new account",
+                        code_of(post_service_account(org_id.clone(), body(named()), current().await, db.conn()).await),
+                    ),
+                    (
+                        "rename account",
+                        code_of(
+                            put_service_account(account_id.clone(), body(named()), current().await, db.conn()).await,
+                        ),
+                    ),
+                    (
+                        "delete accounts",
+                        code_of(delete_service_accounts(body(json!([account_id])), current().await, db.conn()).await),
+                    ),
+                    ("granted", code_of(get_granted_policies(account_id.clone(), current().await, db.conn()).await)),
+                    (
+                        "set granted",
+                        code_of(
+                            put_granted_policies(account_id.clone(), body(granted), current().await, db.conn()).await,
+                        ),
+                    ),
+                    ("tokens", code_of(get_access_tokens(account_id.clone(), current().await, db.conn()).await)),
+                    (
+                        "new token",
+                        code_of(
+                            post_access_token(account_id.clone(), body(new_token), current().await, db.conn()).await,
+                        ),
+                    ),
+                    (
+                        "revoke",
+                        code_of(
+                            revoke_access_tokens(
+                                account_id.clone(),
+                                body(json!({"ids": [token]})),
+                                current().await,
+                                db.conn(),
+                            )
+                            .await,
+                        ),
+                    ),
+                    ("events", code_of(get_sm_events(org_id.clone(), range, current().await, db.conn()).await)),
+                    ("access", code_of(get_project_policies(project_id.clone(), current().await, db.conn()).await)),
+                    (
+                        "set access",
+                        code_of(
+                            put_project_policies(project_id.clone(), body(access), current().await, db.conn(), nt)
+                                .await,
+                        ),
+                    ),
+                ]);
+            }
+            let wrong: Vec<_> = codes.iter().filter(|(_, code)| *code != 404).collect();
+            assert!(wrong.is_empty(), "{wrong:?}");
+            assert_eq!(stored().await, before);
+
+            // A bulk request which is also about an organization which is on refuses the others like missing ones
+            let other = test_db::sm_organization(&conn).await.uuid;
+            let other_owner = {
+                let mut other_owner = Membership::new(owner.user_uuid.clone(), other.clone(), None);
+                other_owner.set_type(MembershipType::Owner);
+                other_owner.status = 2;
+                other_owner.save(&conn).await.unwrap();
+                other_owner
+            };
+            let own = SmProject::new(other.clone(), encrypted("own"));
+            own.insert(SmActor::Unchecked, &conn).await.unwrap();
+            let ids = body(json!([project_id, own.uuid]));
+            let deleted = delete_projects(ids, headers(&other_owner, &conn).await, db.conn(), nt).await.unwrap().0;
+            let errors: HashMap<&str, &Value> =
+                deleted["data"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap(), &r["error"])).collect();
+            assert_eq!(errors[&**project_id], &json!("access denied"));
+            assert_eq!(errors[&*own.uuid], &Value::Null);
+
+            // And all is there again
+            SmSwitch::test_set(&org, true, &conn).await;
+            assert_eq!(stored().await.1, encrypted("newer"));
+            assert_eq!(code_of(get_secret(secret_id.clone(), as_machine(), db.conn()).await), 200);
+        });
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn only_an_owner_switches_and_every_change_has_its_event() {
+        test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+            let conn = db.conn();
+            let rocket = rocket_with_notify();
+            let nt = rocket::State::get(&rocket).unwrap();
+            // A new one is off
+            let org = test_db::organization(&conn).await.uuid;
+            let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
+            let admin = test_db::member(&conn, &org, MembershipType::Admin, &[]).await.1;
+            let user = test_db::member(&conn, &org, MembershipType::User, &[]).await.1;
+            let elsewhere = test_db::organization(&conn).await.uuid;
+            let stranger = test_db::member(&conn, &elsewhere, MembershipType::Owner, &[]).await.1;
+
+            let get = async |member: &Membership| {
+                let headers = SmHeaders::from(headers(member, &conn).await);
+                get_switch(org.clone(), headers, db.conn()).await
+            };
+            let put = async |member: &Membership, enabled: bool| {
+                let headers = SmHeaders::from(headers(member, &conn).await);
+                put_switch(org.clone(), body(json!({"enabled": enabled})), headers, db.conn(), nt).await
+            };
+            let events = async || {
+                conn.run(|c| {
+                    use crate::db::schema::event;
+                    use diesel::prelude::*;
+                    event::table
+                        .filter(event::event_type.eq(EventType::SecretsManagerSwitched as i32))
+                        .select((event::org_uuid, event::act_user_uuid))
+                        .load::<(Option<OrganizationId>, Option<UserId>)>(c)
+                        .unwrap()
+                })
+                .await
+            };
+            let revision =
+                async |member: &Membership| User::find_by_uuid(&member.user_uuid, &conn).await.unwrap().updated_at;
+
+            assert_eq!(get(&owner).await.unwrap().0, json!({"enabled": false}));
+            assert_eq!(get(&admin).await.unwrap().0, json!({"enabled": false}));
+            for member in [&user, &stranger] {
+                assert_eq!(code_of(get(member).await), 404);
+            }
+            for member in [&admin, &user, &stranger] {
+                assert_eq!(code_of(put(member, true).await), 404);
+            }
+            assert!(!SmSwitch::is_on(&org, &conn).await);
+            assert_eq!(events().await.len(), 0);
+
+            let before = revision(&user).await;
+            assert_eq!(put(&owner, true).await.unwrap().0, json!({"enabled": true}));
+            assert_eq!(get(&admin).await.unwrap().0, json!({"enabled": true}));
+            assert!(revision(&user).await > before);
+            assert_eq!(events().await, [(Some(org.clone()), Some(owner.user_uuid.clone()))]);
+
+            // No change, no event
+            let before = revision(&user).await;
+            assert_eq!(put(&owner, true).await.unwrap().0, json!({"enabled": true}));
+            assert_eq!(revision(&user).await, before);
+            assert_eq!(events().await.len(), 1);
+            assert_eq!(code_of(put(&admin, false).await), 404);
+
+            // Without its event nothing changes
+            conn.run(|c| {
+                use diesel::connection::SimpleConnection;
+                c.batch_execute("CREATE TRIGGER no_event BEFORE INSERT ON event BEGIN SELECT RAISE(ABORT, 'no'); END")
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(code_of(put(&owner, false).await), 503);
+            assert!(SmSwitch::is_on(&org, &conn).await);
+        });
+    }
+
+    /// What the request was allowed to do can be gone by the time of its write, so every write asks again.
+    #[cfg(sqlite)]
+    #[test]
+    fn a_write_after_the_organization_was_switched_off_changes_nothing() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::sm_organization(&conn).await.uuid;
+            let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
+            let owner = SmPrincipal::User(owner.user_uuid);
+            let mut project = SmProject::new(org.clone(), encrypted("project"));
+            assert!(project.insert(SmActor::Of(&owner), &conn).await.unwrap());
+            SmSwitch::test_set(&org, false, &conn).await;
+
+            let new = SmProject::new(org.clone(), encrypted("new"));
+            assert!(!new.insert(SmActor::Of(&owner), &conn).await.unwrap());
+            assert!(!project.rename(SmActor::Of(&owner), encrypted("other"), &conn).await.unwrap());
+            let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
+            assert!(!account.insert(SmActor::Of(&owner), &[], &conn).await.unwrap());
+            let secret = SmSecret::new(org.clone(), None, encrypted("k"), encrypted("v"), encrypted("n"));
+            assert_eq!(secret.insert(SmActor::Of(&owner), None, &conn).await.unwrap(), SmUpdate::Gone);
+            let (done, _) =
+                SmProject::delete(SmActor::Of(&owner), std::slice::from_ref(&project), &conn).await.unwrap();
+            assert!(done.is_empty());
+            assert_eq!(SmProject::find_by_org(&org, &conn).await.len(), 1);
+            assert!(SmServiceAccount::find_by_org(&org, &conn).await.is_empty());
+        });
     }
 
     /// A login of the organization, in a collection if there is one.
@@ -1634,7 +2089,7 @@ mod tests {
             let conn = db.conn();
             let rocket = rocket_with_notify();
             let nt = rocket::State::get(&rocket).unwrap();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let post = async |date: Value| {
                 let body = json!({
@@ -1697,7 +2152,7 @@ mod tests {
     fn a_machine_gets_no_custom_field_of_the_entry() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let project = SmProject::new(org.clone(), encrypted("project"));
             project.insert(SmActor::Unchecked, &conn).await.unwrap();
@@ -1762,11 +2217,11 @@ mod tests {
             let conn = db.conn();
             let rocket = rocket_with_notify();
             let nt = rocket::State::get(&rocket).unwrap();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let other_owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             // In the other organization, the owner of the first one is only a user
-            let other_org = test_db::organization(&conn).await.uuid;
+            let other_org = test_db::sm_organization(&conn).await.uuid;
             let mut other_member = Membership::new(owner.user_uuid.clone(), other_org.clone(), None);
             other_member.atype = MembershipType::User as i32;
             other_member.status = 2;
@@ -1895,7 +2350,7 @@ mod tests {
             let conn = db.conn();
             let rocket = rocket_with_notify();
             let nt = rocket::State::get(&rocket).unwrap();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
             let project = SmProject::new(org.clone(), encrypted("project"));
             project.insert(SmActor::Unchecked, &conn).await.unwrap();
@@ -2304,8 +2759,8 @@ mod tests {
         fn a_member_without_an_entry_has_nothing() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
-                let other = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let other = test_db::sm_organization(&conn).await.uuid;
                 let (project, elsewhere) = (project(&org, &conn).await, project(&org, &conn).await);
                 let secret = secret(&project, &conn).await;
                 let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
@@ -2355,7 +2810,7 @@ mod tests {
         fn a_member_with_read_reads_and_changes_nothing() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let (project, hidden) = (project(&org, &conn).await, project(&org, &conn).await);
                 let (secret_, other) = (secret(&project, &conn).await, secret(&hidden, &conn).await);
@@ -2411,7 +2866,7 @@ mod tests {
         fn a_member_with_write_changes_what_is_writable_only() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let (first, second) = (project(&org, &conn).await, project(&org, &conn).await);
                 let (read, hidden) = (project(&org, &conn).await, project(&org, &conn).await);
@@ -2502,8 +2957,8 @@ mod tests {
         fn a_connected_secret_is_read_only_for_a_member() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
-                let other = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let other = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let owner = person(&org, MembershipType::Owner, &conn).await;
                 let project = project(&org, &conn).await;
@@ -2620,7 +3075,7 @@ mod tests {
         fn only_a_confirmed_membership_counts_and_groups_only_while_they_exist() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let project = project(&org, &conn).await;
                 let secret = secret(&project, &conn).await;
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
@@ -2685,7 +3140,7 @@ mod tests {
 
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let grouped = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
@@ -2719,8 +3174,8 @@ mod tests {
             test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await.uuid;
-                let other = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let other = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let grouped = person(&org, MembershipType::User, &conn).await;
@@ -2852,7 +3307,7 @@ mod tests {
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
                 // Also without the foreign keys
                 conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
-                let org = test_db::organization(&conn).await;
+                let org = test_db::sm_organization(&conn).await;
                 let member = person(&org.uuid, MembershipType::User, &conn).await;
                 let stays = person(&org.uuid, MembershipType::User, &conn).await;
                 let project = project(&org.uuid, &conn).await;
@@ -2882,7 +3337,7 @@ mod tests {
         fn the_profile_offers_the_secrets_manager_with_the_first_entry() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
                 // Through a group only, then directly only, and gone again
@@ -2945,7 +3400,7 @@ mod tests {
         fn reads_of_a_member_are_logged_and_refused_writes_are_not() {
             test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let (project, hidden) = (project(&org, &conn).await, project(&org, &conn).await);
                 let (secret_, other) = (secret(&project, &conn).await, secret(&hidden, &conn).await);
@@ -2988,7 +3443,7 @@ mod tests {
         fn a_change_of_access_needs_its_event() {
             test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
@@ -3026,7 +3481,7 @@ mod tests {
         fn a_write_checks_again_what_the_person_may_do() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let (a, b) = (project(&org, &conn).await, project(&org, &conn).await);
                 let writer = principal(&member);
@@ -3091,7 +3546,7 @@ mod tests {
         fn a_write_into_a_deleted_project_is_refused() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let admin = principal(&admin);
                 let (a, b) = (project(&org, &conn).await, project(&org, &conn).await);
@@ -3117,7 +3572,7 @@ mod tests {
         fn a_demoted_admin_writes_nothing() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let mut admin = person(&org, MembershipType::Admin, &conn).await;
                 let mut project = project(&org, &conn).await;
                 let mut account = SmServiceAccount::new(org.clone(), encrypted("account"));
@@ -3181,8 +3636,8 @@ mod tests {
         fn a_bulk_delete_takes_only_what_the_member_may_write() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
-                let other = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let other = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let [write, read, hidden] =
                     [project(&org, &conn).await, project(&org, &conn).await, project(&org, &conn).await];
@@ -3222,8 +3677,8 @@ mod tests {
             test_db::run(async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await.uuid;
-                let other = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let other = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
                 let team = group(&org, &[&member], &conn).await;
@@ -3254,7 +3709,7 @@ mod tests {
             test_db::run(async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 for body in [json!({"userGrantedPolicyRequests": []}), json!({"groupGrantedPolicyRequests": []})] {
                     assert!(serde_json::from_value::<ProjectPoliciesData>(body).is_err());
                 }
@@ -3297,8 +3752,8 @@ mod tests {
         fn deleting_a_project_leaves_people_of_other_organizations_alone() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
-                let other = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let other = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let stranger = person(&other, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
@@ -3329,7 +3784,7 @@ mod tests {
             test_db::run(async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let mut invited = person(&org, MembershipType::User, &conn).await;
@@ -3394,7 +3849,7 @@ mod tests {
             test_db::run(async |db| {
                 support_the_secrets_manager();
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let project = project(&org, &conn).await;
                 let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
                 let policy = SmAccessPolicy {
@@ -3456,7 +3911,7 @@ mod tests {
         fn restoring_nothing_needs_write_access_too() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let reader = person(&org, MembershipType::User, &conn).await;
                 let writer = person(&org, MembershipType::User, &conn).await;
@@ -3480,7 +3935,7 @@ mod tests {
         fn a_connection_to_an_own_entry_ends_with_the_membership() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let project = project(&org, &conn).await;
                 let mut cipher = entry(None, None, &conn).await;
@@ -3539,7 +3994,7 @@ mod tests {
         fn removing_a_member_survives_an_error_which_ends_the_transaction() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let project = project(&org, &conn).await;
                 let mut cipher = entry(None, None, &conn).await;
@@ -3564,7 +4019,7 @@ mod tests {
             test_db::run(async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await;
+                let org = test_db::sm_organization(&conn).await;
                 let member = person(&org.uuid, MembershipType::User, &conn).await;
                 let stays = person(&org.uuid, MembershipType::User, &conn).await;
                 let team = group(&org.uuid, &[&member], &conn).await;
@@ -3610,7 +4065,7 @@ mod tests {
         fn a_change_of_access_tells_the_member_to_sync() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let bystander = person(&org, MembershipType::User, &conn).await;
@@ -3650,7 +4105,7 @@ mod tests {
             test_db::run(async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await;
+                let org = test_db::sm_organization(&conn).await;
                 let member = person(&org.uuid, MembershipType::User, &conn).await;
                 let stays = person(&org.uuid, MembershipType::User, &conn).await;
                 let project = project(&org.uuid, &conn).await;
@@ -3699,7 +4154,7 @@ mod tests {
                 initialize_keys().await.unwrap();
                 support_the_secrets_manager();
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let project = project(&org, &conn).await;
                 let account = SmServiceAccount::new(org.clone(), encrypted("name"));
                 let policy = SmAccessPolicy {
@@ -3814,7 +4269,7 @@ mod tests {
             test_db::run(async |_| {
                 let db = test_db::TestDb::on_disk();
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
                 give(&project, &[(of(&member), true)], &conn).await;
@@ -3858,7 +4313,7 @@ mod tests {
             test_db::run(async |_| {
                 let db = test_db::TestDb::on_disk();
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let project = project(&org, &conn).await;
                 let secret = secret(&project, &conn).await;
@@ -3880,7 +4335,7 @@ mod tests {
         fn the_answer_of_a_write_needs_nothing_after_it() {
             test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let project = project(&org, &conn).await;
                 let secret = secret(&project, &conn).await;
@@ -3923,7 +4378,7 @@ mod tests {
         fn a_revision_date_which_cant_be_moved_fails_no_change_of_access() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
@@ -3969,7 +4424,7 @@ mod tests {
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
                 execute("PRAGMA foreign_keys = ON", &conn).await;
                 assert_eq!(count("SELECT foreign_keys AS n FROM pragma_foreign_keys".to_owned(), &conn).await, 1);
-                let org = test_db::organization(&conn).await;
+                let org = test_db::sm_organization(&conn).await;
                 let admin = person(&org.uuid, MembershipType::Admin, &conn).await;
                 let leaving = person(&org.uuid, MembershipType::Admin, &conn).await;
                 let gone = person(&org.uuid, MembershipType::User, &conn).await;
@@ -4034,7 +4489,7 @@ mod tests {
         fn a_purge_is_complete_when_our_cleanup_fails_for_one_entry() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let project = project(&org, &conn).await;
                 let mut ciphers = Vec::new();
@@ -4069,7 +4524,7 @@ mod tests {
         fn removing_a_member_with_entries_and_a_database_which_fails() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let project = project(&org, &conn).await;
                 let stuck = person(&org, MembershipType::User, &conn).await;
                 let removed = person(&org, MembershipType::User, &conn).await;
@@ -4099,7 +4554,7 @@ mod tests {
         fn an_invited_member_is_expected_with_the_email_of_the_member_list() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let mut invited = person(&org, MembershipType::User, &conn).await;
                 invited.status = MembershipStatus::Invited as i32;
@@ -4131,7 +4586,7 @@ mod tests {
             test_db::run(async |db| {
                 let conn = db.conn();
                 sm_test_flag::GROUPS_ENABLED.set(Some(true));
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let gone = person(&org, MembershipType::User, &conn).await;
@@ -4230,7 +4685,7 @@ mod tests {
         fn a_secret_listed_with_two_revisions_empties_nothing() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let admin = person(&org, MembershipType::Admin, &conn).await;
                 let project = project(&org, &conn).await;
                 let secret = secret(&project, &conn).await;
@@ -4255,7 +4710,7 @@ mod tests {
         fn a_bulk_write_loads_the_levels_of_the_person_once() {
             test_db::run(async |db| {
                 let conn = db.conn();
-                let org = test_db::organization(&conn).await.uuid;
+                let org = test_db::sm_organization(&conn).await.uuid;
                 let member = person(&org, MembershipType::User, &conn).await;
                 let project = project(&org, &conn).await;
                 give(&project, &[(of(&member), true)], &conn).await;

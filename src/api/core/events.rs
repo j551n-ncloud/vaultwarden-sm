@@ -13,7 +13,7 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, CustomPermission, Event, EventType, Membership, MembershipId,
             MembershipType, OrganizationId, Send, SendId, SmPrincipal, SmProjectId, SmSecretId, SmServiceAccountId,
-            SmSubject, UserId,
+            SmSubject, UserId, save_sm_event,
         },
     },
     error::MapResult,
@@ -450,6 +450,8 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
 /// What a Secrets Manager event is about.
 #[derive(Clone, Copy)]
 pub enum SmEventTarget<'a> {
+    /// The organization itself, which the event always names
+    Organization,
     Secret(&'a SmSecretId),
     Project(&'a SmProjectId),
     /// The entry of a member or group for a project
@@ -468,20 +470,21 @@ pub async fn log_sm_event(
     headers: &SmHeaders,
     conn: &DbConn,
 ) {
-    try_log_sm_event(event_type, target, org_id, headers, conn).await.unwrap_or(());
+    try_log_sm_event(event_type, target, org_id, headers, conn).await.unwrap_or_default();
 }
 
 /// The same, for what must not happen without its event. Without an event log there is nothing which can fail.
+/// Returns `false`, with nothing saved, if the organization is off by now.
 pub async fn try_log_sm_event(
     event_type: EventType,
     target: SmEventTarget<'_>,
     org_id: &OrganizationId,
     headers: &SmHeaders,
     conn: &DbConn,
-) -> EmptyResult {
+) -> ApiResult<bool> {
     match sm_event(event_type, target, org_id, headers) {
-        Some(event) => event.save(conn).await,
-        None => Ok(()),
+        Some(event) => save_sm_event(&event, org_id, conn).await,
+        None => Ok(true),
     }
 }
 
@@ -498,6 +501,7 @@ pub fn sm_event(
     let mut event = Event::new(event_type as i32, None);
     // A machine account can't manage machine accounts, so this never overwrites the acting one below
     match target {
+        SmEventTarget::Organization => {}
         SmEventTarget::Secret(id) => event.secret_uuid = Some(id.clone()),
         SmEventTarget::Project(id) => event.project_uuid = Some(id.clone()),
         SmEventTarget::ProjectAccess(id, subject) => {
@@ -554,12 +558,36 @@ mod tests {
         },
     };
 
+    /// The clients can't write an event of the Secrets Manager, whether it is on or off.
+    #[test]
+    fn clients_cannot_collect_events_of_the_secrets_manager() {
+        test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await.uuid;
+            let (user, _) = test_db::member(&conn, &org, MembershipType::Owner, &[]).await;
+            let events: Vec<_> = (EventType::SecretRetrieved as i32..EventType::SendCreatedText as i32)
+                .map(|t| json!({"type": t, "date": "2027-01-01T00:00:00Z", "organizationId": org}))
+                .collect();
+            let headers = Headers {
+                host: "http://localhost".into(),
+                device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 9),
+                user,
+                ip: ClientIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                },
+            };
+            let data = Json(serde_json::from_value(Value::Array(events)).unwrap());
+            post_events_collect(data, headers, db.conn()).await.unwrap();
+            assert_eq!(Event::count_by_org(&org, &conn).await, 0);
+        });
+    }
+
     /// The events of the Secrets Manager are only for Owners and Admins, also through the ordinary event routes.
     #[test]
     fn the_ordinary_event_routes_keep_the_secrets_manager_from_others() {
         test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
             let conn = db.conn();
-            let org = test_db::organization(&conn).await.uuid;
+            let org = test_db::sm_organization(&conn).await.uuid;
             let (_, admin) = test_db::member(&conn, &org, MembershipType::Admin, &[]).await;
             let (_, custom) =
                 test_db::member(&conn, &org, MembershipType::Custom, &[CustomPermission::AccessEventLogs]).await;

@@ -827,6 +827,13 @@ pub mod test_db {
         org
     }
 
+    /// With the Secrets Manager switched on, which is off for a new organization.
+    pub async fn sm_organization(conn: &DbConn) -> Organization {
+        let org = organization(conn).await;
+        super::models::SmSwitch::test_set(&org.uuid, true, conn).await;
+        org
+    }
+
     pub async fn member(
         conn: &DbConn,
         org: &OrganizationId,

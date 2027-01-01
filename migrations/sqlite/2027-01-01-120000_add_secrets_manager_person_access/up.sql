@@ -29,3 +29,16 @@ UPDATE sm_secret_links SET owner_member_uuid = (
         AND users_organizations.org_uuid = sm_secrets.org_uuid
         AND users_organizations.user_uuid = ciphers.user_uuid
 );
+
+-- The Secrets Manager is on for an organization with a row here, and off without one
+CREATE TABLE sm_organizations (
+    org_uuid   TEXT     NOT NULL PRIMARY KEY REFERENCES organizations (uuid) ON DELETE CASCADE,
+    enabled_at DATETIME NOT NULL
+);
+
+-- On for those which use it already
+INSERT INTO sm_organizations (org_uuid, enabled_at)
+SELECT uuid, CURRENT_TIMESTAMP FROM organizations
+WHERE uuid IN (SELECT org_uuid FROM sm_projects)
+    OR uuid IN (SELECT org_uuid FROM sm_secrets)
+    OR uuid IN (SELECT org_uuid FROM sm_service_accounts);

@@ -1141,7 +1141,7 @@ mod tests {
     /// A member with the secret `value`, connected to the password of a login of the organization, and a machine
     /// account which may change both.
     async fn setup(conn: &DbConn) -> Setup {
-        let org = test_db::organization(conn).await.uuid;
+        let org = test_db::sm_organization(conn).await.uuid;
         let member = test_db::member(conn, &org, MembershipType::Owner, &[]).await.1;
         let project = SmProject::new(org.clone(), "2.project".into());
         project.insert(SmActor::Unchecked, conn).await.unwrap();
@@ -1287,7 +1287,7 @@ mod tests {
         test_db::run(async |db| {
             let conn = db.conn();
             let sql = async |sql: String| conn.run(move |c| c.batch_execute(&sql)).await.unwrap();
-            let other_org = test_db::organization(&conn).await.uuid;
+            let other_org = test_db::sm_organization(&conn).await.uuid;
             let new_password = login("theirs", Some(LATER));
             let old_password = login("theirs", Some(EARLIER));
             for (name, change, expected) in [
@@ -1373,7 +1373,7 @@ mod tests {
     fn a_machine_does_not_change_a_password_which_others_get_too() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let other_org = test_db::organization(&conn).await.uuid;
+            let other_org = test_db::sm_organization(&conn).await.uuid;
             // Where another secret with something of the same entry is, and whether the machine may write there
             let elsewhere = |can_write: Option<bool>| Some(can_write);
             for (name, project, field, is_changed) in [
@@ -1439,7 +1439,7 @@ mod tests {
             };
             assert_eq!(state().await, Some(SmLinkState::Synced));
 
-            let other_org = test_db::organization(&conn).await.uuid;
+            let other_org = test_db::sm_organization(&conn).await.uuid;
             let (user, elsewhere) = test_db::member(&conn, &other_org, MembershipType::Owner, &[]).await;
             let mut entry = Cipher::find_by_uuid(&setup.cipher, &conn).await.unwrap();
             entry.organization_uuid = Some(other_org);
@@ -1686,7 +1686,7 @@ mod tests {
                 assert_eq!(all().await, 0);
 
                 // The member: only the entries which are theirs, and only in that organization
-                let second = test_db::organization(&conn).await;
+                let second = test_db::sm_organization(&conn).await;
                 let leaving = test_db::member(&conn, &first.org, MembershipType::Admin, &[]).await.1;
                 let theirs = personal(&leaving.user_uuid).await;
                 let mut also_there = Membership::new(leaving.user_uuid.clone(), second.uuid.clone(), None);

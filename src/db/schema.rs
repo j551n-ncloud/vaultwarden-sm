@@ -420,6 +420,13 @@ table! {
 }
 
 table! {
+    sm_organizations (org_uuid) {
+        org_uuid -> Text,
+        enabled_at -> Timestamp,
+    }
+}
+
+table! {
     sm_projects (uuid) {
         uuid -> Text,
         org_uuid -> Text,
@@ -584,6 +591,7 @@ allow_tables_to_appear_in_same_query!(
     auth_requests,
     user_signature_key_pairs,
     webauthn_credentials,
+    sm_organizations,
     sm_projects,
     sm_secrets,
     sm_secret_links,

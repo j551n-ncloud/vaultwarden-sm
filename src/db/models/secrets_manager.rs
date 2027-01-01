@@ -5,12 +5,20 @@
 //! derived from Bitwarden's commercially licensed modules.
 //!
 //! The tables exist for SQLite only so far, see [`sm_is_supported`].
+//!
+//! Each organization switches it on for itself, see [`SmSwitch`]. While it is off for one, [`SmPrincipal`] gives nobody
+//! anything there. The writes ask it inside their transaction, so nothing is written for an organization which is off.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
-use diesel::{prelude::*, result::Error as DieselError, sql_types::Bool};
+use diesel::{
+    dsl::{exists, select},
+    prelude::*,
+    result::Error as DieselError,
+    sql_types::Bool,
+};
 use serde_json::{Value, json};
 
 #[cfg(sqlite)]
@@ -22,9 +30,9 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         schema::{
-            event, groups, groups_users, sm_access_policies, sm_access_tokens, sm_group_access_policies, sm_projects,
-            sm_secret_links, sm_secret_versions, sm_secrets, sm_service_accounts, sm_user_access_policies, users,
-            users_organizations,
+            event, groups, groups_users, sm_access_policies, sm_access_tokens, sm_group_access_policies,
+            sm_organizations, sm_projects, sm_secret_links, sm_secret_versions, sm_secrets, sm_service_accounts,
+            sm_user_access_policies, users, users_organizations,
         },
     },
     error::{Error, MapResult},
@@ -33,7 +41,7 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{
-    CipherId, Event, GroupId, Membership, MembershipId, MembershipStatus, OrganizationId, UserId,
+    CipherId, Event, GroupId, Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, UserId,
     sm_secret_link::{SmConnection, SmLinkRequest, SmSecretLink, SmVaultPassword},
 };
 
@@ -98,6 +106,177 @@ fn lock_for_writing(conn: &mut DbConnInner) -> QueryResult<()> {
         .set(sm_projects::updated_at.eq(sm_projects::updated_at))
         .execute(conn)?;
     Ok(())
+}
+
+/// The Secrets Manager of one organization is on with a row, and off without one.
+#[derive(Insertable)]
+#[diesel(table_name = sm_organizations)]
+pub struct SmSwitch {
+    pub org_uuid: OrganizationId,
+    pub enabled_at: NaiveDateTime,
+}
+
+/// What came of [`SmSwitch::set`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SmSwitched {
+    /// Not an Owner
+    Refused,
+    /// It was like that already
+    Unchanged,
+    /// With the members of the organization, who have to sync
+    Done(Vec<UserId>),
+}
+
+/// Within a transaction, and off with a database which has no tables.
+fn is_on_in(org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    if !has_tables(conn) {
+        return Ok(false);
+    }
+    select(exists(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))).get_result(conn)
+}
+
+fn confirmed_admin(
+    principal: &SmPrincipal,
+    org_uuid: &OrganizationId,
+    conn: &mut DbConnInner,
+) -> QueryResult<Option<Membership>> {
+    let SmPrincipal::User(user_uuid) = principal else {
+        return Ok(None);
+    };
+    let membership: Option<Membership> = users_organizations::table
+        .filter(users_organizations::user_uuid.eq(user_uuid))
+        .filter(users_organizations::org_uuid.eq(org_uuid))
+        .first(conn)
+        .optional()?;
+    Ok(membership.filter(Membership::is_secrets_manager_admin))
+}
+
+impl SmSwitch {
+    /// On an error it is off. This is on the way of the sync of the password manager, which never fails because of it.
+    pub async fn is_on(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        conn.run(move |conn| or_log(is_on_in(org_uuid, conn), "Checking whether it is on")).await
+    }
+
+    /// Whether any organization has it on.
+    pub async fn is_any_on(conn: &DbConn) -> bool {
+        conn.run(move |conn| {
+            has_tables(conn)
+                && or_log(
+                    select(exists(sm_organizations::table.select(sm_organizations::org_uuid))).get_result(conn),
+                    "Checking whether it is on",
+                )
+        })
+        .await
+    }
+
+    /// For the switch itself, also while it is off: `None` for everybody but Owners and Admins.
+    pub async fn read(principal: &SmPrincipal, org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Option<bool>> {
+        conn.run(move |conn| {
+            conn.transaction::<_, DieselError, _>(|conn| {
+                if !has_tables(conn) || confirmed_admin(principal, org_uuid, conn)?.is_none() {
+                    return Ok(None);
+                }
+                is_on_in(org_uuid, conn).map(Some)
+            })
+            .map_res("Error loading the Secrets Manager switch")
+        })
+        .await
+    }
+
+    /// Switches it on or off, only for an Owner. The event is saved together with the change, or neither is.
+    /// Nothing else is changed or deleted.
+    pub async fn set(
+        principal: &SmPrincipal,
+        org_uuid: &OrganizationId,
+        enabled: bool,
+        event: Option<Event>,
+        conn: &DbConn,
+    ) -> ApiResult<SmSwitched> {
+        let mut is_event_failed = false;
+        let failed = &mut is_event_failed;
+        let switched = conn
+            .run(move |conn| {
+                if !has_tables(conn) {
+                    return Ok(SmSwitched::Refused);
+                }
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    lock_for_writing(conn)?;
+                    let member = confirmed_admin(principal, org_uuid, conn)?;
+                    if member.is_none_or(|m| m.atype != MembershipType::Owner) {
+                        return Ok(SmSwitched::Refused);
+                    }
+                    if is_on_in(org_uuid, conn)? == enabled {
+                        return Ok(SmSwitched::Unchanged);
+                    }
+                    if enabled {
+                        let row = Self {
+                            org_uuid: org_uuid.clone(),
+                            enabled_at: Utc::now().naive_utc(),
+                        };
+                        diesel::insert_into(sm_organizations::table).values(&row).execute(conn)?;
+                    } else {
+                        diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))
+                            .execute(conn)?;
+                    }
+                    if let Some(event) = &event
+                        && let Err(e) = diesel::insert_into(event::table).values(event).execute(conn)
+                    {
+                        *failed = true;
+                        return Err(e);
+                    }
+                    let members = users_organizations::table
+                        .filter(users_organizations::org_uuid.eq(org_uuid))
+                        .select(users_organizations::user_uuid)
+                        .load(conn)?;
+                    Ok(SmSwitched::Done(members))
+                })
+                .map_res("Error saving the Secrets Manager switch")
+            })
+            .await;
+        if is_event_failed && let Err(e) = &switched {
+            let log = format!("The event of the Secrets Manager switch can't be saved, so nothing is changed: {e:#?}");
+            err_code!("The event log can't be written right now. Try again.", log, 503)
+        }
+        switched
+    }
+
+    /// Without an event, for tests.
+    #[cfg(test)]
+    pub async fn test_set(org_uuid: &OrganizationId, enabled: bool, conn: &DbConn) {
+        conn.run(move |conn| {
+            diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))
+                .execute(conn)
+                .unwrap();
+            if enabled {
+                let row = Self {
+                    org_uuid: org_uuid.clone(),
+                    enabled_at: Utc::now().naive_utc(),
+                };
+                diesel::insert_into(sm_organizations::table).values(&row).execute(conn).unwrap();
+            }
+        })
+        .await;
+    }
+}
+
+/// Saves an event unless the organization is off by now, which is checked in the same transaction. Returns `false`
+/// without saving it then.
+pub async fn save_sm_event(event: &Event, org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
+    conn.run(move |conn| {
+        if !has_tables(conn) {
+            return Ok(false);
+        }
+        conn.transaction::<_, DieselError, _>(|conn| {
+            lock_for_writing(conn)?;
+            if !is_on_in(org_uuid, conn)? {
+                return Ok(false);
+            }
+            diesel::insert_into(event::table).values(event).execute(conn)?;
+            Ok(true)
+        })
+        .map_res("Error saving event")
+    })
+    .await
 }
 
 fn project_exists(uuid: &SmProjectId, org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
@@ -393,15 +572,7 @@ impl SmPrincipal {
 
     /// [`Self::is_admin_of`] within a transaction.
     fn is_admin_in(&self, org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
-        let Self::User(user_uuid) = self else {
-            return Ok(false);
-        };
-        let membership: Option<Membership> = users_organizations::table
-            .filter(users_organizations::user_uuid.eq(user_uuid))
-            .filter(users_organizations::org_uuid.eq(org_uuid))
-            .first(conn)
-            .optional()?;
-        Ok(membership.is_some_and(|m| m.is_secrets_manager_admin()))
+        Ok(is_on_in(org_uuid, conn)? && confirmed_admin(self, org_uuid, conn)?.is_some())
     }
 
     /// Whether there can be anything in the organization this may access, to refuse others before loading any of it.
@@ -418,7 +589,7 @@ impl SmPrincipal {
             Self::Machine {
                 org_uuid: own_org,
                 ..
-            } => own_org == org_uuid,
+            } => own_org == org_uuid && is_on_in(org_uuid, conn)?,
         })
     }
 
@@ -507,7 +678,7 @@ impl SmPrincipal {
                     return Ok(SmAccess::NONE);
                 };
                 // The project itself has to be in that organization too, not just the secret
-                if own_org != org_uuid || !project_exists(project_uuid, own_org, conn)? {
+                if own_org != org_uuid || !is_on_in(org_uuid, conn)? || !project_exists(project_uuid, own_org, conn)? {
                     return Ok(SmAccess::NONE);
                 }
                 let can_write: Option<bool> = sm_access_policies::table
@@ -663,6 +834,9 @@ fn member_levels_in(
 ) -> QueryResult<HashMap<SmProjectId, bool>> {
     #[cfg(test)]
     test_flag::LEVELS_LOADED.set(test_flag::LEVELS_LOADED.get() + 1);
+    if !is_on_in(org_uuid, conn)? {
+        return Ok(HashMap::new());
+    }
     let confirmed = MembershipStatus::Confirmed as i32;
     let mut entries: Vec<(SmProjectId, bool)> = sm_user_access_policies::table
         .inner_join(users_organizations::table.on(users_organizations::uuid.eq(sm_user_access_policies::member_uuid)))
@@ -1489,6 +1663,14 @@ impl SmSecret {
         .await
     }
 
+    /// Also of one in the trash.
+    pub async fn org_of(uuid: &SmSecretId, conn: &DbConn) -> Option<OrganizationId> {
+        conn.run(move |conn| {
+            sm_secrets::table.filter(sm_secrets::uuid.eq(uuid)).select(sm_secrets::org_uuid).first(conn).ok()
+        })
+        .await
+    }
+
     /// Not in the trash.
     pub async fn find_by_uuid(uuid: &SmSecretId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
@@ -2300,6 +2482,8 @@ pub(super) async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: 
         let remove = |result: QueryResult<usize>| {
             or_log(result, "Removing the data of an organization");
         };
+        // First, so that nothing new is written for it from here on
+        remove(diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid))).execute(conn));
         remove(
             diesel::delete(
                 sm_access_tokens::table.filter(sm_access_tokens::service_account_uuid.eq_any(account_uuids)),
@@ -2347,13 +2531,14 @@ mod tests {
 
     use super::*;
     use crate::db::{
-        models::{EventPosition, EventType, MembershipType, Organization, User},
+        models::{EventPosition, EventType, Organization, User},
         test_db,
     };
 
     async fn org(name: &str, conn: &DbConn) -> OrganizationId {
         let org = Organization::new(name.into(), "billing@example.com", None, None);
         org.save(conn).await.unwrap();
+        SmSwitch::test_set(&org.uuid, true, conn).await;
         org.uuid
     }
 
@@ -2435,6 +2620,58 @@ mod tests {
         read: true,
         write: false,
     };
+
+    #[test]
+    fn the_migration_switches_on_the_organizations_which_use_it() {
+        use diesel::{sql_types::Text, sqlite::SqliteConnection};
+        use diesel_migrations::MigrationHarness;
+
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = Text)]
+            org_uuid: String,
+        }
+
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        let all = conn.pending_migrations(crate::db::sqlite_migrations::MIGRATIONS).unwrap();
+        let (before, ours): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|m| m.name().version().to_string().as_str() < "20270101120000");
+        for migration in &before {
+            conn.run_migration(migration).unwrap();
+        }
+        conn.batch_execute(
+            "INSERT INTO organizations (uuid, name, billing_email) VALUES ('project', '', ''), ('secret', '', ''),
+                    ('machine', '', ''), ('all', '', ''), ('none', '', '');
+            INSERT INTO sm_projects (uuid, org_uuid, name, created_at, updated_at)
+                VALUES ('p', 'project', '', '2027-01-01', '2027-01-01'),
+                    ('q', 'all', '', '2027-01-01', '2027-01-01');
+            INSERT INTO sm_secrets (uuid, org_uuid, key, value, note, created_at, updated_at, deleted_at, from_vault)
+                VALUES ('s', 'secret', '', '', '', '2027-01-01', '2027-01-01', '2027-01-01', 0),
+                    ('t', 'all', '', '', '', '2027-01-01', '2027-01-01', NULL, 0);
+            INSERT INTO sm_service_accounts (uuid, org_uuid, name, created_at, updated_at, may_change_vault)
+                VALUES ('m', 'machine', '', '2027-01-01', '2027-01-01', 0),
+                    ('n', 'all', '', '2027-01-01', '2027-01-01', 0);",
+        )
+        .unwrap();
+        for migration in &ours {
+            conn.run_migration(migration).unwrap();
+        }
+        let on: Vec<String> = diesel::sql_query("SELECT org_uuid FROM sm_organizations ORDER BY org_uuid")
+            .load::<Row>(&mut conn)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.org_uuid)
+            .collect();
+        assert_eq!(on, ["all", "machine", "project", "secret"]);
+        // The stored time can be read
+        let times = sm_organizations::table.select(sm_organizations::enabled_at).load::<NaiveDateTime>(&mut conn);
+        assert_eq!(times.unwrap().len(), 4);
+        conn.batch_execute(include_str!(
+            "../../../migrations/sqlite/2027-01-01-120000_add_secrets_manager_person_access/down.sql"
+        ))
+        .unwrap();
+        assert!(diesel::sql_query("SELECT org_uuid FROM sm_organizations").load::<Row>(&mut conn).is_err());
+    }
 
     #[test]
     fn only_confirmed_admins_have_access_as_users() {
@@ -2701,9 +2938,16 @@ mod tests {
             }
             assert_eq!(all_ids(&conn).await.len(), 18);
 
+            // The cleanup of the official delete also works while it is off
+            SmSwitch::test_set(&own, false, &conn).await;
             Organization::find_by_uuid(&own, &conn).await.unwrap().delete(&conn).await.unwrap();
 
             assert_eq!(all_ids(&conn).await, others_ids);
+            SmSwitch::test_set(&other, true, &conn).await;
+            let switched = conn
+                .run(|c| sm_organizations::table.select(sm_organizations::org_uuid).load::<OrganizationId>(c).unwrap())
+                .await;
+            assert_eq!(switched, std::slice::from_ref(&other));
             // Like all events in Vaultwarden, those of a deleted organization stay until the event cleanup
             let (start, end) = (Utc::now().naive_utc() - TimeDelta::hours(1), Utc::now().naive_utc());
             for org_uuid in [&own, &other] {

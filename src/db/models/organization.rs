@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, SmSecretLink, TwoFactor, User, UserId, secrets_manager, sm_is_supported,
+    OrgPolicy, OrgPolicyType, SmSecretLink, SmSwitch, TwoFactor, User, UserId, secrets_manager, sm_is_supported,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -403,7 +403,9 @@ impl Organization {
         }
     }
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationResponseModel.cs
-    pub fn to_json(&self) -> Value {
+    pub async fn to_json(&self, conn: &DbConn) -> Value {
+        // Our own implementation, not Bitwarden's
+        let use_secrets_manager = sm_is_supported() && SmSwitch::is_on(&self.uuid, conn).await;
         json!({
             "id": self.uuid,
             "name": self.name,
@@ -421,7 +423,7 @@ impl Organization {
             "useSso": false, // Not supported
             "useKeyConnector": false, // Not supported
             "usePasswordManager": true,
-            "useSecretsManager": sm_is_supported(), // Our own implementation, not Bitwarden's
+            "useSecretsManager": use_secrets_manager,
             "selfHost": true,
             "useApi": true,
             "useDisableSMAdsForUsers": true, // Hide Secrets Manager ads
@@ -826,6 +828,8 @@ impl Membership {
 
         // A Manager is shown with the 3 Collection permissions set, when they have the access_all permission
         let permissions = self.custom_permissions_json();
+        // Our own implementation, not Bitwarden's
+        let use_secrets_manager = sm_is_supported() && SmSwitch::is_on(&self.org_uuid, conn).await;
 
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
         json!({
@@ -852,7 +856,7 @@ impl Membership {
             "useSso": false, // Not supported
             "ssoEnabled": false,
             "useKeyConnector": false,
-            "useSecretsManager": sm_is_supported(), // Our own implementation, not Bitwarden's
+            "useSecretsManager": use_secrets_manager,
             "usePasswordManager": true,
             "useCustomPermissions": true,
             "useActivateAutofillPolicy": false,
@@ -1209,9 +1213,10 @@ impl Membership {
     }
 
     /// Whether the clients should offer the member the Secrets Manager: to Owners and Admins, and to a member with
-    /// access to at least one project.
+    /// access to at least one project, if the organization has it on.
     pub async fn can_access_secrets_manager(&self, conn: &DbConn) -> bool {
         sm_is_supported()
+            && SmSwitch::is_on(&self.org_uuid, conn).await
             && (self.is_secrets_manager_admin()
                 || (self.has_status(MembershipStatus::Confirmed)
                     && !secrets_manager::member_levels(&self.user_uuid, &self.org_uuid, conn).await.is_empty()))
@@ -2051,6 +2056,7 @@ mod tests {
         test_db::run(async |db| {
             let conn = db.conn();
             let org = test_db::organization(&conn).await;
+            SmSwitch::test_set(&org.uuid, true, &conn).await;
             let confirmed = MembershipStatus::Confirmed as i32;
             let mut members = Vec::new();
             for (role, status, expected) in [
@@ -2075,7 +2081,7 @@ mod tests {
                 if supported {
                     assert!(ACTIVE_DB_TYPE.set(DbConnType::Sqlite).is_ok());
                 }
-                assert_eq!(org.to_json()["useSecretsManager"], supported);
+                assert_eq!(org.to_json(&conn).await["useSecretsManager"], supported);
                 for (member, expected) in &members {
                     let context = format!("{supported} {} {}", member.atype, member.status);
                     let profile = member.to_json(&conn).await;
@@ -2087,6 +2093,19 @@ mod tests {
                     let principal = SmPrincipal::User(member.user_uuid.clone());
                     assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");
                 }
+            }
+
+            // Off for the organization: for nobody
+            SmSwitch::test_set(&org.uuid, false, &conn).await;
+            assert_eq!(org.to_json(&conn).await["useSecretsManager"], false);
+            for (member, _) in &members {
+                let profile = member.to_json(&conn).await;
+                let details = member.to_json_details_for_admin(false, false, &conn).await;
+                assert_eq!(profile["useSecretsManager"], false);
+                assert_eq!(profile["accessSecretsManager"], false);
+                assert_eq!(details["accessSecretsManager"], false);
+                let principal = SmPrincipal::User(member.user_uuid.clone());
+                assert!(!principal.is_admin_of(&org.uuid, &conn).await);
             }
         });
     }
