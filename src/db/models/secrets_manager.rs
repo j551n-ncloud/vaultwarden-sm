@@ -556,7 +556,7 @@ impl<'a> SmActor<'a> {
         }
     }
 
-    /// Loaded once for all the secrets of one organization which a bulk write changes, within its transaction.
+    /// Loaded once for all the secrets of one organization which a bulk request is about, within its transaction.
     fn rights_in(self, org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<SmRights<'a>> {
         Ok(match self {
             Self::Of(principal @ SmPrincipal::User(user_uuid)) => {
@@ -606,8 +606,8 @@ impl<'a> SmActor<'a> {
     }
 }
 
-/// What the actor of a bulk write may write in one organization, see [`SmActor::rights_in`].
-#[allow(variant_size_differences, reason = "one per bulk write and organization")]
+/// What the actor of a bulk request may do in one organization, see [`SmActor::rights_in`].
+#[allow(variant_size_differences, reason = "one per bulk request and organization")]
 enum SmRights<'a> {
     Everything,
     /// The levels of a member, see [`member_levels`]
@@ -617,20 +617,21 @@ enum SmRights<'a> {
 
 impl SmRights<'_> {
     /// The decision of [`SmPrincipal::access_to_secret`].
-    fn may_write(&self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<bool> {
+    fn access_to_secret(&self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<SmAccess> {
         Ok(match self {
-            Self::Everything => true,
-            Self::Member(levels) => {
-                let level = secret.project_uuid.as_ref().and_then(|project| levels.get(project));
-                match level {
-                    Some(true) => {
-                        SmAccess::level(true).for_secret(true, SmSecretLink::is_stored(&secret.uuid, conn)?).write
-                    }
-                    _ => false,
-                }
-            }
-            Self::Machine(principal) => principal.access_to_secret_in(secret, conn)?.write,
+            Self::Everything => SmAccess::FULL,
+            Self::Member(levels) => match secret.project_uuid.as_ref().and_then(|project| levels.get(project)) {
+                // Only for writing it matters whether it is connected
+                Some(true) => SmAccess::level(true).for_secret(true, SmSecretLink::is_stored(&secret.uuid, conn)?),
+                Some(false) => SmAccess::level(false),
+                None => SmAccess::NONE,
+            },
+            Self::Machine(principal) => principal.access_to_secret_in(secret, conn)?,
         })
+    }
+
+    fn may_write(&self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<bool> {
+        Ok(self.access_to_secret(secret, conn)?.write)
     }
 
     /// Whether anything at all may be restored: by an Admin, or a member who can write a project.
@@ -1380,6 +1381,49 @@ impl SmSecretRead {
                 }))
             })
             .map_res("Error loading a secret")
+        })
+        .await
+    }
+
+    /// Several secrets, each of them as [`Self::load`] reads it, without versions, and all from one state of the
+    /// database. `None` if even one of them isn't there or may not be read.
+    pub async fn load_all(
+        principal: &SmPrincipal,
+        uuids: &[&SmSecretId],
+        conn: &DbConn,
+    ) -> ApiResult<Option<Vec<Self>>> {
+        conn.run(move |conn| {
+            conn.transaction::<_, DieselError, _>(|conn| {
+                let mut rights = HashMap::new();
+                let mut reads = Vec::with_capacity(uuids.len());
+                for &uuid in uuids {
+                    let secret: Option<SmSecret> = sm_secrets::table
+                        .filter(sm_secrets::uuid.eq(uuid))
+                        .filter(sm_secrets::deleted_at.is_null())
+                        .first(conn)
+                        .optional()?;
+                    let Some(secret) = secret else {
+                        return Ok(None);
+                    };
+                    let rights = match rights.entry(secret.org_uuid.clone()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(SmActor::Of(principal).rights_in(&secret.org_uuid, conn)?),
+                    };
+                    let access = rights.access_to_secret(&secret, conn)?;
+                    if !access.read {
+                        return Ok(None);
+                    }
+                    reads.push(Self {
+                        access,
+                        view: SmSecretView::load_in(principal, &secret, conn)?,
+                        is_admin: principal.is_admin_in(&secret.org_uuid, conn)?,
+                        versions: Vec::new(),
+                        secret,
+                    });
+                }
+                Ok(Some(reads))
+            })
+            .map_res("Error loading secrets")
         })
         .await
     }

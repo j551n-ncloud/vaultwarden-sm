@@ -52,7 +52,9 @@ fn routes_with(supported: bool) -> Vec<Route> {
         delete_projects,
         get_secrets,
         get_project_secrets,
+        get_project,
         get_secret,
+        get_secrets_by_ids,
         post_secret,
         put_secret,
         delete_secrets,
@@ -184,6 +186,19 @@ async fn get_projects(org_id: OrganizationId, headers: SmHeaders, conn: DbConn) 
         }
     }
     Ok(list(&projects))
+}
+
+/// Whoever has it in the list of projects, as it is there.
+#[get("/projects/<project_id>")]
+async fn get_project(project_id: SmProjectId, headers: SmHeaders, conn: DbConn) -> JsonResult {
+    let Some(project) = SmProject::find_by_uuid(&project_id, &conn).await else {
+        not_found!("Project doesn't exist")
+    };
+    let access = headers.principal.access_to(&project.org_uuid, Some(&project.uuid), &conn).await;
+    if !access.read {
+        not_found!("No access to the project")
+    }
+    Ok(Json(project.to_json(access)))
 }
 
 #[post("/organizations/<org_id>/projects", data = "<data>")]
@@ -342,26 +357,56 @@ async fn get_secret(secret_id: SmSecretId, headers: SmHeaders, conn: DbConn) -> 
     let Some(read) = SmSecretRead::load(&headers.principal, &secret_id, false, &conn).await? else {
         not_found!("Secret doesn't exist, or no access to it")
     };
+    log_secret_read(&read.secret, &headers, &conn).await?;
+    let may_change_vault = headers.principal.may_change_vault(&conn).await;
+    Ok(Json(read_secret_json(&headers.principal, read, may_change_vault)))
+}
+
+/// A secret with its value and note, only after the event of the read is saved.
+fn read_secret_json(principal: &SmPrincipal, read: SmSecretRead, may_change_vault: bool) -> Value {
     let SmSecretRead {
         secret,
         access,
         view,
         ..
     } = read;
-    log_secret_read(&secret, &headers, &conn).await?;
-
-    let mut json = secret_json(&headers.principal, &secret, access, &view);
+    let mut json = secret_json(principal, &secret, access, &view);
     json["value"] = Value::String(secret.value);
     json["note"] = Value::String(secret.note);
-    if matches!(headers.principal, SmPrincipal::Machine { .. }) {
+    if matches!(principal, SmPrincipal::Machine { .. }) {
         let status = view.connection.and_then(|connection| connection.status(&secret.org_uuid));
         let entry = status.and_then(|status| status.vault_entry);
         json["vaultEntry"] = match entry {
-            Some(entry) => entry.to_json(access.write && headers.principal.may_change_vault(&conn).await),
+            Some(entry) => entry.to_json(access.write && may_change_vault),
             None => Value::Null,
         };
     }
-    Ok(Json(json))
+    json
+}
+
+#[derive(Deserialize)]
+struct SecretIdsData {
+    ids: Vec<SmSecretId>,
+}
+
+/// Several secrets at once, each one like [`get_secret`] gives it. All or nothing: if one of them isn't there or may
+/// not be read, the answer is 404 and nothing is logged. An id which is listed twice is given once.
+#[post("/secrets/get-by-ids", data = "<data>")]
+async fn get_secrets_by_ids(data: Json<SecretIdsData>, headers: SmHeaders, conn: DbConn) -> JsonResult {
+    check_count(data.ids.len())?;
+    let mut seen = HashSet::new();
+    let ids: Vec<&SmSecretId> = data.ids.iter().filter(|id| seen.insert(*id)).collect();
+    let Some(reads) = SmSecretRead::load_all(&headers.principal, &ids, &conn).await? else {
+        not_found!("Not all of the secrets exist, or no access to one of them")
+    };
+    // All events first, so that nothing is handed out without its event
+    for read in &reads {
+        log_secret_read(&read.secret, &headers, &conn).await?;
+    }
+    let may_change_vault = headers.principal.may_change_vault(&conn).await;
+    let secrets: Vec<Value> =
+        reads.into_iter().map(|read| read_secret_json(&headers.principal, read, may_change_vault)).collect();
+    Ok(list(&secrets))
 }
 
 fn secret_json(principal: &SmPrincipal, secret: &SmSecret, access: SmAccess, view: &SmSecretView) -> Value {
@@ -375,7 +420,8 @@ fn secret_json(principal: &SmPrincipal, secret: &SmSecret, access: SmAccess, vie
     json
 }
 
-/// The secret as it is after a change, without its value. A machine account also gets to know whether that changed the
+/// The secret as it is after a change, without its value and note: stored ones only leave the server together with an
+/// event, see [`echo_to_machine`] for what a machine gets back. It also gets to know whether the change changed the
 /// vault entry too.
 ///
 /// `view` was read in the transaction of the change, so that nothing can fail here anymore.
@@ -385,12 +431,25 @@ fn changed_secret_json(
     access: SmAccess,
     is_entry_changed: bool,
     view: &SmSecretView,
-) -> Json<Value> {
+) -> Value {
     let mut json = secret_json(principal, secret, access, view);
     if matches!(principal, SmPrincipal::Machine { .. }) {
         json["vaultEntryChanged"] = Value::Bool(is_entry_changed);
     }
-    Json(json)
+    json
+}
+
+/// Bitwarden's `bws` wants `value` and `note` in the answer to a write. A machine account gets back what it sent in this
+/// request, never what is stored: what it didn't send stays out.
+fn echo_to_machine(json: &mut Value, principal: &SmPrincipal, value: Option<String>, note: Option<String>) {
+    if !matches!(principal, SmPrincipal::Machine { .. }) {
+        return;
+    }
+    for (field, sent) in [("value", value), ("note", note)] {
+        if let Some(sent) = sent {
+            json[field] = Value::String(sent);
+        }
+    }
 }
 
 /// The connection to a vault entry in a request: `null` isn't the same as missing.
@@ -619,6 +678,7 @@ async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: Sm
         SmLinkChange::Keep | SmLinkChange::Disconnect => None,
     };
 
+    let (value, note) = (data.value.clone(), data.note.clone());
     let mut secret = SmSecret::new(org_id, project_id, data.key, data.value, data.note);
     secret.from_vault = link.is_some();
     secret.expiry_date = data.expiry_date;
@@ -627,7 +687,9 @@ async fn post_secret(org_id: OrganizationId, data: Json<SecretData>, headers: Sm
         Err(refused) => return refusal(&refused),
     };
     log_secret_event(EventType::SecretCreated, &secret.uuid, &secret.org_uuid, &headers, &conn).await;
-    Ok(changed_secret_json(&headers.principal, &secret, access, false, &view))
+    let mut json = changed_secret_json(&headers.principal, &secret, access, false, &view);
+    echo_to_machine(&mut json, &headers.principal, Some(value), Some(note));
+    Ok(Json(json))
 }
 
 /// What is missing stays as it is. An empty list of projects isn't missing: it takes the secret out of its project.
@@ -696,6 +758,7 @@ async fn put_secret(
     let vault_password = check_vault_password(data.vault_password, data.value.is_some(), &headers.principal)?;
     let link = check_link(data.link, &secret.org_uuid, data.value.is_some(), &headers.principal, &conn).await?;
 
+    let (value, note) = (data.value.clone(), data.note.clone());
     let change = SmSecretChange {
         project,
         key: data.key,
@@ -709,7 +772,9 @@ async fn put_secret(
         restore_version: None,
     };
     let (is_entry_changed, view) = update_secret(&mut secret, change, &headers, &conn, &nt).await?;
-    Ok(changed_secret_json(&headers.principal, &secret, access, is_entry_changed, &view))
+    let mut json = changed_secret_json(&headers.principal, &secret, access, is_entry_changed, &view);
+    echo_to_machine(&mut json, &headers.principal, value, note);
+    Ok(Json(json))
 }
 
 /// Returns whether that also changed the vault entry it is connected to, and what the answer says about the secret.
@@ -919,7 +984,7 @@ async fn restore_secret_version(
         ..SmSecretChange::default()
     };
     let (is_entry_changed, view) = update_secret(&mut secret, change, &headers, &conn, &nt).await?;
-    Ok(changed_secret_json(&headers.principal, &secret, access, is_entry_changed, &view))
+    Ok(Json(changed_secret_json(&headers.principal, &secret, access, is_entry_changed, &view)))
 }
 
 #[get("/organizations/<org_id>/service-accounts")]
@@ -1594,7 +1659,7 @@ mod tests {
     #[test]
     fn every_endpoint_tells_when_the_database_is_not_supported() {
         let routes = routes_with(false);
-        assert_eq!(routes.len(), 27);
+        assert_eq!(routes.len(), 29);
         let requests: Vec<_> = routes.iter().map(|r| (r.method, r.uri.path().replace(['<', '>'], ""))).collect();
         let client = rocket::local::blocking::Client::untracked(rocket_with_notify().mount("/", routes)).unwrap();
         for (method, path) in requests {
@@ -1920,7 +1985,8 @@ mod tests {
                 },
             };
             let as_owner = async || SmHeaders::from(headers(&owner, &conn).await);
-            // The answers to changes, no event tells about a value which was read there
+            // The answers to changes, no event tells about a value which was read there. So they have none, besides what
+            // a machine account sent itself.
             let without_value = |json: Value| {
                 assert_eq!((json.get("value"), json.get("note")), (None, None));
                 json
@@ -1946,8 +2012,17 @@ mod tests {
             let get =
                 async |id: &SmSecretId, headers: SmHeaders| get_secret(id.clone(), headers, db.conn()).await.unwrap().0;
             let put = async |id: &SmSecretId, body: Value, headers: SmHeaders| {
-                let data = Json(serde_json::from_value(body).unwrap());
-                put_secret(id.clone(), data, headers, db.conn(), nt).await.map(|json| without_value(json.0))
+                let is_machine = matches!(headers.principal, SmPrincipal::Machine { .. });
+                let data = Json(serde_json::from_value(body.clone()).unwrap());
+                put_secret(id.clone(), data, headers, db.conn(), nt).await.map(|json| {
+                    if is_machine {
+                        let json = json.0;
+                        assert_eq!((json.get("value"), json.get("note")), (body.get("value"), body.get("note")));
+                        json
+                    } else {
+                        without_value(json.0)
+                    }
+                })
             };
 
             // Persons: the connection, and never the vault entry
@@ -4272,6 +4347,287 @@ mod tests {
                 let ids = secrets.iter().map(|s| &s.uuid).collect();
                 assert!(SmSecret::restore(actor, &ids, &org, &conn).await.unwrap());
                 assert_eq!(loaded(), 1);
+            });
+        }
+
+        // Addition 18i: what Bitwarden's `bws` needs
+
+        async fn machine_on(project: &SmProject, can_write: bool, conn: &DbConn) -> SmHeaders {
+            support_the_secrets_manager();
+            let mut account = SmServiceAccount::new(project.org_uuid.clone(), encrypted("machine"));
+            // Then it gets the most about a vault entry
+            account.may_change_vault = can_write;
+            let policy = SmAccessPolicy {
+                service_account_uuid: account.uuid.clone(),
+                project_uuid: project.uuid.clone(),
+                can_write,
+            };
+            account.insert(SmActor::Unchecked, &[policy], conn).await.unwrap();
+            SmHeaders {
+                principal: SmPrincipal::test_machine(&account.uuid, &project.org_uuid, conn).await,
+                device_type: None,
+                ip: ClientIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                },
+            }
+        }
+
+        fn again(headers: &SmHeaders) -> SmHeaders {
+            SmHeaders {
+                principal: headers.principal.clone(),
+                device_type: headers.device_type,
+                ip: ClientIp {
+                    ip: headers.ip.ip,
+                },
+            }
+        }
+
+        async fn by_ids(ids: &[&SmSecretId], headers: SmHeaders, db: &test_db::TestDb) -> ApiResult<Value> {
+            get_secrets_by_ids(data(json!({"ids": ids})), headers, db.conn()).await.map(|answer| answer.0)
+        }
+
+        /// How often each secret was read, as the event log of the organization tells.
+        async fn reads(org: &OrganizationId, conn: &DbConn) -> Vec<String> {
+            let events = events_of_type(org, EventType::SecretRetrieved, conn).await;
+            let mut ids: Vec<String> = events.iter().map(|e| e["secretId"].as_str().unwrap().to_owned()).collect();
+            ids.sort();
+            ids
+        }
+
+        fn sorted(ids: &[&SmSecretId]) -> Vec<String> {
+            let mut ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            ids.sort();
+            ids
+        }
+
+        #[test]
+        fn several_secrets_are_given_only_if_all_of_them_may_be_read() {
+            test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let other = test_db::organization(&conn).await.uuid;
+                let owner = person(&org, MembershipType::Owner, &conn).await;
+                let stranger = person(&other, MembershipType::Owner, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let mut revoked = person(&org, MembershipType::User, &conn).await;
+                let (a, b, c) = (project(&org, &conn).await, project(&org, &conn).await, project(&other, &conn).await);
+                let (sa, sb, sc) = (secret(&a, &conn).await, secret(&b, &conn).await, secret(&c, &conn).await);
+                let trashed = secret(&a, &conn).await;
+                let deleted = SmSecret::trash(SmActor::Unchecked, std::slice::from_ref(&trashed), &conn).await;
+                assert_eq!(deleted.unwrap().len(), 1);
+                let loose = SmSecret::new(org.clone(), None, encrypted("k"), encrypted("v"), encrypted("n"));
+                loose.insert(SmActor::Unchecked, None, &conn).await.unwrap();
+                let unknown = SmSecret::new(org.clone(), None, encrypted("k"), encrypted("v"), encrypted("n"));
+                give(&a, &[(of(&member), false), (of(&revoked), true)], &conn).await;
+                revoked.status -= 128;
+                revoked.save(&conn).await.unwrap();
+                let machine = machine_on(&a, true, &conn).await;
+
+                let (sa, sb, sc, trashed, loose, unknown) =
+                    (&sa.uuid, &sb.uuid, &sc.uuid, &trashed.uuid, &loose.uuid, &unknown.uuid);
+                // Each with one id which is allowed, before and after the other one
+                for forbidden in [sb, sc, trashed, loose, unknown] {
+                    for ids in [[sa, forbidden], [forbidden, sa]] {
+                        refused(by_ids(&ids, again(&machine), db).await, NOT_FOUND);
+                        refused(by_ids(&ids, sm(&member, &conn).await, db).await, NOT_FOUND);
+                    }
+                }
+                // An Admin reads all of their own organization, but nothing of another one and nothing in the trash
+                for forbidden in [sc, trashed, unknown] {
+                    refused(by_ids(&[sa, forbidden], sm(&owner, &conn).await, db).await, NOT_FOUND);
+                }
+                for nobody in [&revoked, &stranger] {
+                    refused(by_ids(&[sa], sm(nobody, &conn).await, db).await, NOT_FOUND);
+                }
+                refused(by_ids(&[sc, sa], sm(&stranger, &conn).await, db).await, NOT_FOUND);
+
+                assert_eq!(reads(&org, &conn).await, Vec::<String>::new());
+                assert_eq!(reads(&other, &conn).await, Vec::<String>::new());
+            });
+        }
+
+        #[test]
+        fn several_secrets_are_given_like_one_and_each_read_is_logged() {
+            test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let other = test_db::organization(&conn).await.uuid;
+                let owner = person(&org, MembershipType::Owner, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let (a, c) = (project(&org, &conn).await, project(&other, &conn).await);
+                let (first, second) = (secret(&a, &conn).await, secret(&a, &conn).await);
+                let foreign = secret(&c, &conn).await;
+                let (first, second, foreign) = (&first.uuid, &second.uuid, &foreign.uuid);
+                give(&a, &[(of(&member), false)], &conn).await;
+                let machine = machine_on(&a, false, &conn).await;
+                let mut count = 0;
+
+                for who in [again(&machine), sm(&member, &conn).await, sm(&owner, &conn).await] {
+                    let mut single = Vec::new();
+                    for id in [second, first] {
+                        single.push(get_secret(id.clone(), again(&who), db.conn()).await.unwrap().0);
+                    }
+                    sm_test_flag::LEVELS_LOADED.set(0);
+                    let several = by_ids(&[second, first], again(&who), db).await.unwrap();
+                    assert!(sm_test_flag::LEVELS_LOADED.get() <= 1);
+                    assert_eq!(several["data"], Value::Array(single));
+                    assert_eq!(several["object"], "list");
+                    count += 4;
+                    assert_eq!(reads(&org, &conn).await.len(), count);
+                }
+
+                // Listed twice: given once, and read once
+                let twice = by_ids(&[first, first], again(&machine), db).await.unwrap();
+                assert_eq!(twice["data"].as_array().unwrap().len(), 1);
+                assert_eq!(reads(&org, &conn).await.len(), count + 1);
+                let none = by_ids(&[], again(&machine), db).await.unwrap();
+                assert_eq!(none["data"], json!([]));
+                assert_eq!(reads(&org, &conn).await.len(), count + 1);
+
+                let many = vec![first; MAX_IDS + 1];
+                let too_many = by_ids(&many, again(&machine), db).await.unwrap_err();
+                assert!(too_many.message().contains("Only 500 entries"));
+                assert!(by_ids(&many[1..], again(&machine), db).await.is_ok());
+                assert_eq!(reads(&org, &conn).await.len(), count + 2);
+
+                // Somebody who is in both organizations
+                let mut second_membership = Membership::new(owner.user_uuid.clone(), other.clone(), None);
+                second_membership.set_type(MembershipType::Owner);
+                second_membership.status = MembershipStatus::Confirmed as i32;
+                second_membership.save(&conn).await.unwrap();
+                let before = reads(&org, &conn).await.len();
+                let both = by_ids(&[first, foreign], sm(&owner, &conn).await, db).await.unwrap();
+                assert_eq!(ids(&both["data"]), sorted(&[first, foreign]).into_iter().collect());
+                assert_eq!(reads(&org, &conn).await.len(), before + 1);
+                assert_eq!(reads(&other, &conn).await, sorted(&[foreign]));
+
+                execute(NO_EVENTS, &conn).await;
+                refused(by_ids(&[first, second], again(&machine), db).await, NO_LOG);
+            });
+        }
+
+        #[test]
+        fn several_connected_secrets_are_given_like_one() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let owner = person(&org, MembershipType::Owner, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                give(&project, &[(of(&member), true)], &conn).await;
+                let cipher = entry(Some(&org), None, &conn).await;
+                let new = data(json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                    "projectIds": [project.uuid], "link": link_to(&cipher)}));
+                let created = post_secret(org.clone(), new, sm(&owner, &conn).await, db.conn()).await.unwrap().0;
+                let id: SmSecretId = serde_json::from_value(created["id"].clone()).unwrap();
+                let machine = machine_on(&project, true, &conn).await;
+
+                for who in [again(&machine), sm(&member, &conn).await, sm(&owner, &conn).await] {
+                    let single = get_secret(id.clone(), again(&who), db.conn()).await.unwrap().0;
+                    let several = by_ids(&[&id], who, db).await.unwrap();
+                    assert_eq!(several["data"][0], single);
+                }
+                let of_machine = by_ids(&[&id], again(&machine), db).await.unwrap();
+                assert_eq!(of_machine["data"][0]["connected"], true);
+                assert!(of_machine["data"][0]["vaultEntry"].is_object(), "{of_machine}");
+                let of_member = by_ids(&[&id], sm(&member, &conn).await, db).await.unwrap();
+                assert_eq!(
+                    (&of_member["data"][0]["write"], &of_member["data"][0]["link"]),
+                    (&json!(false), &Value::Null)
+                );
+            });
+        }
+
+        #[test]
+        fn one_project_is_given_to_whoever_has_it_in_the_list() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let other = test_db::organization(&conn).await.uuid;
+                let owner = person(&org, MembershipType::Owner, &conn).await;
+                let stranger = person(&other, MembershipType::Owner, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let mut revoked = person(&org, MembershipType::User, &conn).await;
+                let (a, b, c) = (project(&org, &conn).await, project(&org, &conn).await, project(&other, &conn).await);
+                give(&a, &[(of(&member), false), (of(&revoked), true)], &conn).await;
+                revoked.status -= 128;
+                revoked.save(&conn).await.unwrap();
+                let machine = machine_on(&a, true, &conn).await;
+                let unknown = SmProject::new(org.clone(), encrypted("unknown"));
+                let get = async |project: &SmProject, who: SmHeaders| {
+                    get_project(project.uuid.clone(), who, db.conn()).await.map(|answer| answer.0)
+                };
+
+                for hidden in [&b, &c, &unknown] {
+                    refused(get(hidden, again(&machine)).await, NOT_FOUND);
+                    refused(get(hidden, sm(&member, &conn).await).await, NOT_FOUND);
+                }
+                refused(get(&c, sm(&owner, &conn).await).await, NOT_FOUND);
+                for nobody in [&revoked, &stranger] {
+                    refused(get(&a, sm(nobody, &conn).await).await, NOT_FOUND);
+                }
+
+                for who in [again(&machine), sm(&member, &conn).await, sm(&owner, &conn).await] {
+                    let listed = get_projects(org.clone(), again(&who), db.conn()).await.unwrap().0;
+                    let listed = listed["data"].as_array().unwrap();
+                    let item = listed.iter().find(|item| item["id"] == *a.uuid).unwrap();
+                    assert_eq!(&get(&a, who).await.unwrap(), item);
+                }
+                assert_eq!(get(&a, sm(&member, &conn).await).await.unwrap()["write"], false);
+            });
+        }
+
+        #[test]
+        fn a_write_gives_a_machine_back_only_what_it_sent() {
+            test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let owner = person(&org, MembershipType::Owner, &conn).await;
+                let (a, b) = (project(&org, &conn).await, project(&org, &conn).await);
+                let (own, hidden) = (secret(&a, &conn).await, secret(&b, &conn).await);
+                let writer = machine_on(&a, true, &conn).await;
+                let reader = machine_on(&a, false, &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+                let post = async |project: &SmProject, who: SmHeaders| {
+                    let new =
+                        data(json!({"key": encrypted("k"), "value": encrypted("sent"), "note": encrypted("told"),
+                        "projectIds": [project.uuid]}));
+                    post_secret(org.clone(), new, who, db.conn()).await.map(|answer| answer.0)
+                };
+                let put = async |secret: &SmSecret, body: Value, who: SmHeaders| {
+                    put_secret(secret.uuid.clone(), data(body), who, db.conn(), nt()).await.map(|answer| answer.0)
+                };
+                let both = |answer: &Value| (answer.get("value").cloned(), answer.get("note").cloned());
+                let sent = |text: &str| Some(json!(encrypted(text)));
+
+                // Refused writes give nothing
+                let change = json!({"value": encrypted("sent")});
+                refused(post(&a, again(&reader)).await, NOT_FOUND);
+                refused(post(&b, again(&writer)).await, NOT_FOUND);
+                refused(put(&own, change.clone(), again(&reader)).await, NOT_FOUND);
+                refused(put(&hidden, change, again(&writer)).await, NOT_FOUND);
+
+                let created = post(&a, again(&writer)).await.unwrap();
+                assert_eq!(both(&created), (sent("sent"), sent("told")));
+                let all = json!({"key": encrypted("k"), "value": encrypted("other"), "note": encrypted("new")});
+                let changed = put(&own, all.clone(), again(&writer)).await.unwrap();
+                assert_eq!(both(&changed), (sent("other"), sent("new")));
+                // Nothing which was not sent, so nothing stored leaves the server without its event
+                let renamed = put(&own, json!({"key": encrypted("k2")}), again(&writer)).await.unwrap();
+                assert_eq!(both(&renamed), (None, None));
+                let noted = put(&own, json!({"note": encrypted("n2")}), again(&writer)).await.unwrap();
+                assert_eq!(both(&noted), (None, sent("n2")));
+                let version = data(json!({"versionId": version_of(&own, &conn).await}));
+                let restored = restore_secret_version(own.uuid.clone(), version, again(&writer), db.conn(), nt()).await;
+                assert_eq!(both(&restored.unwrap().0), (None, None));
+                assert_eq!(reads(&org, &conn).await, Vec::<String>::new());
+
+                // Persons get neither, as before
+                let created = post(&a, sm(&owner, &conn).await).await.unwrap();
+                assert_eq!(both(&created), (None, None));
+                let changed = put(&own, all, sm(&owner, &conn).await).await.unwrap();
+                assert_eq!(both(&changed), (None, None));
             });
         }
     }
