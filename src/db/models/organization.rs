@@ -2050,7 +2050,7 @@ mod tests {
     #[test]
     fn the_secrets_manager_is_offered_to_confirmed_admins_where_it_works() {
         use super::super::SmPrincipal;
-        use crate::db::{ACTIVE_DB_TYPE, DbConnType, test_db};
+        use crate::db::test_db;
 
         test_db::run(async |db| {
             let conn = db.conn();
@@ -2075,23 +2075,17 @@ mod tests {
                 members.push((member, expected));
             }
 
-            // Off until the type of the database is known, which is how it stays with the other databases
-            for supported in [false, true] {
-                if supported {
-                    assert!(ACTIVE_DB_TYPE.set(DbConnType::Sqlite).is_ok());
-                }
-                assert_eq!(org.to_json(&conn).await["useSecretsManager"], supported);
-                for (member, expected) in &members {
-                    let context = format!("{supported} {} {}", member.atype, member.status);
-                    let profile = member.to_json(&conn).await;
-                    let details = member.to_json_details_for_admin(false, false, &conn).await;
-                    assert_eq!(profile["useSecretsManager"], supported, "{context}");
-                    assert_eq!(profile["accessSecretsManager"], supported && *expected, "{context}");
-                    assert_eq!(details["accessSecretsManager"], supported && *expected, "{context}");
-                    // The server decides the same way as what it tells the clients
-                    let principal = SmPrincipal::User(member.user_uuid.clone());
-                    assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");
-                }
+            assert_eq!(org.to_json(&conn).await["useSecretsManager"], true);
+            for (member, expected) in &members {
+                let context = format!("{} {}", member.atype, member.status);
+                let profile = member.to_json(&conn).await;
+                let details = member.to_json_details_for_admin(false, false, &conn).await;
+                assert_eq!(profile["useSecretsManager"], true, "{context}");
+                assert_eq!(profile["accessSecretsManager"], *expected, "{context}");
+                assert_eq!(details["accessSecretsManager"], *expected, "{context}");
+                // The server decides the same way as what it tells the clients
+                let principal = SmPrincipal::User(member.user_uuid.clone());
+                assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");
             }
 
             // Off for the organization: for nobody

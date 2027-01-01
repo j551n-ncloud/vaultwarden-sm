@@ -41,8 +41,8 @@ use macros::UuidFromParam;
 use super::{
     CipherId, Event, GroupId, Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, UserId,
     sm_db::{
-        SmTxError, sm_body_id, sm_lock_cipher, sm_lock_group, sm_lock_member, sm_next_statement_read_committed,
-        sm_read, sm_result, sm_write, sm_write_even_if_off,
+        SmTxError, sm_body_id, sm_is_sqlite, sm_lock_cipher, sm_lock_group, sm_lock_member,
+        sm_next_statement_read_committed, sm_read, sm_result, sm_write, sm_write_even_if_off,
     },
     sm_secret_link::{SmConnection, SmLinkRequest, SmSecretLink, SmVaultPassword},
 };
@@ -1001,7 +1001,8 @@ impl SmProjectAccess {
         let with_groups = sm_groups_enabled();
         conn.run(move |conn| {
             sm_read(conn, |conn| {
-                if !is_on_in(&project.org_uuid, conn)? {
+                // SQLite reads the entries also while it is off, the caller asks before
+                if !sm_is_sqlite(conn) && !is_on_in(&project.org_uuid, conn)? {
                     return Ok(Self::default());
                 }
                 Self::load(project, with_groups, conn)
@@ -2547,8 +2548,9 @@ impl SmGrantedAccess {
     pub async fn find(service_account_uuid: &SmServiceAccountId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
             sm_read(conn, |conn| match SmServiceAccount::org_of(service_account_uuid, conn)? {
-                Some(org_uuid) if is_on_in(&org_uuid, conn)? => Self::load(service_account_uuid, conn),
-                _ => Ok(None),
+                // SQLite reads the access also while it is off, the caller asks before
+                Some(org_uuid) if !sm_is_sqlite(conn) && !is_on_in(&org_uuid, conn)? => Ok(None),
+                _ => Self::load(service_account_uuid, conn),
             })
             .expect("Error loading access policies")
         })

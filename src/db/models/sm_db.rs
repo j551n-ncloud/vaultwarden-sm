@@ -18,9 +18,11 @@ use diesel::connection::SimpleConnection;
 use diesel::{prelude::*, result::DatabaseErrorKind, result::Error as DieselError};
 use serde::{Deserialize, Deserializer};
 
+#[cfg(any(mysql, postgresql))]
+use crate::db::schema::sm_organizations;
 use crate::{
     api::ApiResult,
-    db::{DbConnInner, schema::sm_organizations},
+    db::DbConnInner,
     error::{Error, MapResult},
 };
 
@@ -261,6 +263,7 @@ fn lock_for_writing(conn: &mut DbConnInner) -> QueryResult<()> {
     Ok(())
 }
 
+#[cfg(any(mysql, postgresql, test))]
 /// Everybody locks in the same order, so that two writes of several organizations can't wait for each other.
 fn lock_order<'a>(orgs: &[&'a OrganizationId]) -> Vec<&'a OrganizationId> {
     let mut orgs = orgs.to_vec();
@@ -270,11 +273,25 @@ fn lock_order<'a>(orgs: &[&'a OrganizationId]) -> Vec<&'a OrganizationId> {
 }
 
 /// Locks the rows of the organizations, and returns those which are on.
+///
+/// SQLite has no locks for rows and one writer at a time: nothing can be switched off until the end, and every write
+/// checks what its actor may do, which is nothing while it is off. So it returns all of them.
 fn lock_organizations(conn: &mut DbConnInner, orgs: &[&OrganizationId]) -> QueryResult<HashSet<OrganizationId>> {
-    #[cfg(sqlite)]
-    if matches!(conn, DbConnInner::Sqlite(_)) {
-        lock_for_writing(conn)?;
+    match conn {
+        #[cfg(mysql)]
+        DbConnInner::Mysql(_) => lock_rows(conn, orgs),
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(_) => lock_rows(conn, orgs),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            lock_for_writing(conn)?;
+            Ok(orgs.iter().map(|org| (*org).clone()).collect())
+        }
     }
+}
+
+#[cfg(any(mysql, postgresql))]
+fn lock_rows(conn: &mut DbConnInner, orgs: &[&OrganizationId]) -> QueryResult<HashSet<OrganizationId>> {
     let mut on = HashSet::new();
     for org in lock_order(orgs) {
         let row = sm_organizations::table
@@ -287,7 +304,7 @@ fn lock_organizations(conn: &mut DbConnInner, orgs: &[&OrganizationId]) -> Query
             #[cfg(postgresql)]
             DbConnInner::Postgresql(conn) => row.for_update().first(conn).optional()?,
             #[cfg(sqlite)]
-            DbConnInner::Sqlite(conn) => row.first(conn).optional()?,
+            DbConnInner::Sqlite(_) => unreachable!("only for the other databases"),
         };
         // The database may ignore case
         if found.is_some_and(|(found, enabled)| enabled && found == *org) {
@@ -310,7 +327,7 @@ fn write<T>(
         let mut is_body_done = false;
         let result = transaction(conn, Isolation::Write, |conn| {
             let on = lock_organizations(conn, orgs)?;
-            if on.is_empty() && !even_if_off {
+            if on.is_empty() && !orgs.is_empty() && !even_if_off {
                 return Ok(None);
             }
             let value = body(conn, &on)?;
@@ -324,7 +341,8 @@ fn write<T>(
 }
 
 /// A write transaction for these organizations. `body` gets those which are on, and must leave out what is of another
-/// one. It can run more than once. `None` without running it if all are off, then nothing is written.
+/// one. It can run more than once. `None` without running it if all are off, then nothing is written. On SQLite it gets all
+/// of them, see [`lock_organizations`].
 pub fn sm_write<T>(
     conn: &mut DbConnInner,
     orgs: &[&OrganizationId],
