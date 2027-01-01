@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, SmSecretLink, TwoFactor, User, UserId, sm_is_supported,
+    OrgPolicy, OrgPolicyType, SmSecretLink, TwoFactor, User, UserId, secrets_manager, sm_is_supported,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -779,7 +779,7 @@ impl Organization {
         OrgPolicy::delete_all_by_organization(&self.uuid, conn).await?;
         Group::delete_all_by_organization(&self.uuid, conn).await?;
         OrganizationApiKey::delete_all_by_organization(&self.uuid, conn).await?;
-        super::secrets_manager::delete_all_by_organization(&self.uuid, conn).await?;
+        secrets_manager::delete_all_by_organization(&self.uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(organizations::table.filter(organizations::uuid.eq(self.uuid)))
@@ -879,7 +879,7 @@ impl Membership {
             "familySponsorshipLastSyncDate": null,
             "familySponsorshipValidUntil": null,
             "familySponsorshipToDelete": null,
-            "accessSecretsManager": self.can_access_secrets_manager(),
+            "accessSecretsManager": self.can_access_secrets_manager(conn).await,
             "accessPam": false,
             // limit collection creation to managers with access_all permission to prevent issues
             "limitCollectionCreation": self.atype < MembershipType::Manager || !self.access_all,
@@ -992,7 +992,7 @@ impl Membership {
             "claimedByOrganization": false, // Means not managed via the Members UI, like SSO
             "usesKeyConnector": false, // Not supported
             // By role and status and not a setting of the member, so the clients have nothing to send back
-            "accessSecretsManager": self.can_access_secrets_manager(),
+            "accessSecretsManager": self.can_access_secrets_manager(conn).await,
 
             "object": "organizationUserUserDetails",
         })
@@ -1146,6 +1146,7 @@ impl Membership {
                     )
                     .execute(conn)?;
                     SmSecretLink::delete_all_to_personal_entries(&org_uuid, &user_uuid, conn)?;
+                    secrets_manager::delete_entries_of_member(&member_uuid, conn)?;
                     Ok(converted)
                 })
                 .map_res("Error removing user from organization")
@@ -1195,16 +1196,21 @@ impl Membership {
         (self.access_all || self.atype >= MembershipType::Admin) && self.has_status(MembershipStatus::Confirmed)
     }
 
-    /// The Secrets Manager is only for confirmed Owners and Admins. [`SmPrincipal::is_admin_of`] checks this too.
+    /// Confirmed Owners and Admins may do everything in the Secrets Manager. [`SmPrincipal::is_admin_of`] checks this
+    /// too.
     ///
     /// [`SmPrincipal::is_admin_of`]: super::SmPrincipal::is_admin_of
     pub fn is_secrets_manager_admin(&self) -> bool {
         self.atype >= MembershipType::Admin && self.has_status(MembershipStatus::Confirmed)
     }
 
-    /// Whether the clients should offer the member the Secrets Manager.
-    pub fn can_access_secrets_manager(&self) -> bool {
-        sm_is_supported() && self.is_secrets_manager_admin()
+    /// Whether the clients should offer the member the Secrets Manager: to Owners and Admins, and to a member with
+    /// access to at least one project.
+    pub async fn can_access_secrets_manager(&self, conn: &DbConn) -> bool {
+        sm_is_supported()
+            && (self.is_secrets_manager_admin()
+                || (self.has_status(MembershipStatus::Confirmed)
+                    && !secrets_manager::member_levels(&self.user_uuid, &self.org_uuid, conn).await.is_empty()))
     }
 
     /// Whether this member may edit every collection and the items in them in the Admin Console: every member with

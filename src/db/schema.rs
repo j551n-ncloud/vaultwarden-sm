@@ -493,6 +493,22 @@ table! {
 }
 
 table! {
+    sm_user_access_policies (member_uuid, project_uuid) {
+        member_uuid -> Text,
+        project_uuid -> Text,
+        can_write -> Bool,
+    }
+}
+
+table! {
+    sm_group_access_policies (group_uuid, project_uuid) {
+        group_uuid -> Text,
+        project_uuid -> Text,
+        can_write -> Bool,
+    }
+}
+
+table! {
     sm_access_tokens (uuid) {
         uuid -> Text,
         service_account_uuid -> Text,
@@ -574,4 +590,6 @@ allow_tables_to_appear_in_same_query!(
     sm_service_accounts,
     sm_access_policies,
     sm_access_tokens,
+    sm_user_access_policies,
+    sm_group_access_policies,
 );

@@ -703,11 +703,17 @@ pub mod test_db {
 
     // CONFIG must initialize in a child process: the DNS bootstrap test needs it uninitialized.
     pub fn run(test: impl AsyncFnOnce(&TestDb)) {
+        run_with_env(&[], test);
+    }
+
+    /// With settings on top, which the configuration of the child process reads.
+    pub fn run_with_env(env: &[(&str, &str)], test: impl AsyncFnOnce(&TestDb)) {
         if std::env::var_os("VAULTWARDEN_ISOLATED_CONFIG_TEST").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env("VAULTWARDEN_ISOLATED_CONFIG_TEST", "1")
                 .env("DATABASE_URL", "sqlite://:memory:")
+                .envs(env.iter().copied())
                 // Keep a local `.env` out of the tests, such as SMTP settings that would send mail
                 .env(
                     "ENV_FILE",

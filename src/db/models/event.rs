@@ -167,6 +167,7 @@ pub enum EventType {
     ProjectCreated = 2201,
     ProjectEdited = 2202,
     ProjectDeleted = 2203,
+    ProjectAccessChanged = 2290, // Ours: the entry of a member or group
     // ServiceAccountUserAdded = 2300, // Not supported
     // ServiceAccountUserRemoved = 2301, // Not supported
     // ServiceAccountGroupAdded = 2302, // Not supported

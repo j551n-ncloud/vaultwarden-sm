@@ -1,5 +1,5 @@
 //! The Secrets Manager API, proof of concept. The paths and models follow the AGPL controllers of Bitwarden's server.
-//! Not supported yet: groups and member policies, importing and exporting, and other databases than SQLite.
+//! Not supported yet: importing and exporting, and other databases than SQLite.
 //!
 //! Ref: <https://github.com/bitwarden/server/tree/main/src/Api/SecretsManager/Controllers>
 
@@ -26,11 +26,12 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Cipher, CipherAccessScope, CipherId, Event, EventPosition, EventType, OrganizationId, SmAccess,
-            SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmConnection, SmGrantedAccess, SmLinkChange, SmLinkField,
-            SmLinkRequest, SmLinkStatus, SmPrincipal, SmProject, SmProjectChange, SmProjectId, SmSecret,
-            SmSecretChange, SmSecretId, SmSecretInfo, SmSecretVersion, SmSecretVersionId, SmServiceAccount,
-            SmServiceAccountId, SmUpdate, SmVaultPassword, sm_is_supported, sm_unsupported_error,
+            Cipher, CipherAccessScope, CipherId, Event, EventPosition, EventType, GroupId, MembershipId,
+            OrganizationId, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmConnection, SmGrantedAccess,
+            SmLinkChange, SmLinkField, SmLinkRequest, SmLinkStatus, SmPrincipal, SmProject, SmProjectAccess,
+            SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId, SmSecretInfo, SmSecretLink,
+            SmSecretVersion, SmSecretVersionId, SmServiceAccount, SmServiceAccountId, SmSubject, SmUpdate,
+            SmVaultPassword, User, UserId, sm_groups_enabled, sm_is_supported, sm_unsupported_error,
         },
     },
     error::MapResult,
@@ -69,6 +70,8 @@ fn routes_with(supported: bool) -> Vec<Route> {
         post_access_token,
         revoke_access_tokens,
         get_sm_events,
+        get_project_policies,
+        put_project_policies,
     ];
     if !supported {
         for route in &mut routes {
@@ -217,7 +220,7 @@ async fn put_project(project_id: SmProjectId, data: Json<NameData>, headers: Hea
 
 /// The secrets in them stay, but without a project, so only Owners and Admins can reach them from then on.
 #[post("/projects/delete", data = "<ids>")]
-async fn delete_projects(ids: Json<Vec<SmProjectId>>, headers: Headers, conn: DbConn) -> JsonResult {
+async fn delete_projects(ids: Json<Vec<SmProjectId>>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let headers = SmHeaders::from(headers);
     let mut allowed = Vec::new();
     for id in unique_ids(&ids)? {
@@ -227,7 +230,8 @@ async fn delete_projects(ids: Json<Vec<SmProjectId>>, headers: Headers, conn: Db
             allowed.push(project);
         }
     }
-    let done = SmProject::delete(&allowed, &conn).await?;
+    let (done, people) = SmProject::delete(&allowed, &conn).await?;
+    sync_people(people, &conn, &nt).await;
     for project in allowed.iter().filter(|project| done.contains(&project.uuid)) {
         let target = SmEventTarget::Project(&project.uuid);
         log_sm_event(EventType::ProjectDeleted, target, &project.org_uuid, &headers, &conn).await;
@@ -236,16 +240,22 @@ async fn delete_projects(ids: Json<Vec<SmProjectId>>, headers: Headers, conn: Db
 }
 
 /// What persons and machine accounts get to know about the connection to a vault entry, in lists and alone.
+/// `member_connected` is only there for a member, and says whether the secret has a connection at all.
 fn add_connection(
     json: &mut Value,
     principal: &SmPrincipal,
     org_id: &OrganizationId,
     connection: Option<&SmConnection>,
+    member_connected: Option<bool>,
 ) {
     let status = connection.and_then(|connection| connection.status(org_id));
     json["outdated"] = Value::Bool(status.as_ref().is_some_and(SmLinkStatus::is_outdated));
     json["link"] = Value::Null;
     match principal {
+        // A member never gets to know the entry
+        SmPrincipal::User(_) if member_connected.is_some() => {
+            json["connected"] = Value::Bool(member_connected == Some(true));
+        }
         SmPrincipal::User(_) => {
             if let (Some(connection), Some(status)) = (connection, status) {
                 json["link"] = connection.to_json(&status);
@@ -263,14 +273,17 @@ fn secrets_with_projects(
     secrets: &[(SmSecretInfo, SmAccess)],
     projects: &[SmProject],
     connections: &HashMap<SmSecretId, SmConnection>,
+    // Only for a member: the secrets which have a connection
+    member_connected: Option<&HashSet<SmSecretId>>,
 ) -> Value {
     let projects: HashMap<&SmProjectId, &SmProject> = projects.iter().map(|p| (&p.uuid, p)).collect();
     let mut used_projects = HashMap::new();
     let mut secrets_json = Vec::new();
     for (secret, access) in secrets {
         let project = secret.project_uuid.as_ref().and_then(|id| projects.get(id).copied());
-        let mut json = secret.to_json(project, *access);
-        add_connection(&mut json, principal, &secret.org_uuid, connections.get(&secret.uuid));
+        let is_connected = member_connected.map(|connected| connected.contains(&secret.uuid));
+        let mut json = secret.to_json(project, access.for_secret(is_connected.is_some(), is_connected == Some(true)));
+        add_connection(&mut json, principal, &secret.org_uuid, connections.get(&secret.uuid), is_connected);
         secrets_json.push(json);
         if let Some(project) = project {
             used_projects.insert(&project.uuid, json!({"id": project.uuid, "name": project.name}));
@@ -291,7 +304,7 @@ async fn list_secrets(
     conn: &DbConn,
 ) -> Value {
     if !principal.belongs_to(org_id, conn).await {
-        return secrets_with_projects(principal, &[], &[], &HashMap::new());
+        return secrets_with_projects(principal, &[], &[], &HashMap::new(), None);
     }
     let projects = SmProject::find_by_org(org_id, conn).await;
     let mut access_by_project: HashMap<Option<SmProjectId>, SmAccess> = HashMap::new();
@@ -310,7 +323,12 @@ async fn list_secrets(
         }
     }
     let connections = SmConnection::find_by_org(org_id, only_project, conn).await;
-    secrets_with_projects(principal, &secrets, &projects, &connections)
+    let member_connected = if principal.is_member_in(org_id, conn).await {
+        Some(SmSecretLink::secrets_in_org(org_id, conn).await)
+    } else {
+        None
+    };
+    secrets_with_projects(principal, &secrets, &projects, &connections, member_connected.as_ref())
 }
 
 #[get("/organizations/<org_id>/secrets")]
@@ -334,7 +352,7 @@ async fn get_secret(secret_id: SmSecretId, headers: SmHeaders, conn: DbConn) -> 
     let Some((secret, connection)) = SmSecret::find_with_connection(&secret_id, &conn).await else {
         not_found!("Secret doesn't exist")
     };
-    let access = headers.principal.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), &conn).await;
+    let access = headers.principal.access_to_secret(&secret, &conn).await;
     if !access.read {
         not_found!("No access to the secret")
     }
@@ -365,9 +383,15 @@ async fn secret_json(
         Some(id) => SmProject::find_by_uuid_and_org(id, &secret.org_uuid, conn).await,
         None => None,
     };
+    let member_connected = if principal.is_member_in(&secret.org_uuid, conn).await {
+        Some(SmSecretLink::exists(&secret.uuid, conn).await)
+    } else {
+        None
+    };
+    let access = access.for_secret(member_connected.is_some(), member_connected == Some(true));
     let mut json = secret.to_json(project.as_ref(), access);
-    add_connection(&mut json, principal, &secret.org_uuid, connection);
-    if matches!(principal, SmPrincipal::User(_)) {
+    add_connection(&mut json, principal, &secret.org_uuid, connection, member_connected);
+    if matches!(principal, SmPrincipal::User(_)) && member_connected.is_none() {
         json["valueFromVault"] = Value::Bool(secret.from_vault);
     }
     json
@@ -435,6 +459,9 @@ async fn check_link(
             },
         ) => err!("A machine account can't change the connection of a secret"),
     };
+    if !principal.is_admin_of(org_id, conn).await {
+        err!("Only an Owner or Admin can connect a secret to a vault entry")
+    }
     let LinkInput::Object(data) = link else {
         return Ok(SmLinkChange::Disconnect);
     };
@@ -635,7 +662,7 @@ async fn put_secret(
     let Some(mut secret) = SmSecret::find_by_uuid(&secret_id, &conn).await else {
         not_found!("Secret doesn't exist")
     };
-    let mut access = headers.principal.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), &conn).await;
+    let mut access = headers.principal.access_to_secret(&secret, &conn).await;
     if !access.write {
         not_found!("No write access to the secret")
     }
@@ -671,6 +698,7 @@ async fn put_secret(
         last_known_revision,
         link,
         from_vault: false,
+        unconnected_only: headers.principal.is_member_in(&secret.org_uuid, &conn).await,
         vault_password,
     };
     let is_entry_changed = update_secret(&mut secret, change, &headers, &conn, &nt).await?;
@@ -717,37 +745,63 @@ fn check_update(result: &SmUpdate) -> EmptyResult {
     }
 }
 
-/// Moves secrets to the trash, from where only an Owner or Admin can restore them.
+/// Moves secrets to the trash, see [`restore_secrets`] for the way back.
 #[post("/secrets/delete", data = "<ids>")]
 async fn delete_secrets(ids: Json<Vec<SmSecretId>>, headers: SmHeaders, conn: DbConn) -> JsonResult {
     let mut allowed = Vec::new();
+    let mut unconnected_only = HashSet::new();
     for id in unique_ids(&ids)? {
         if let Some(secret) = SmSecret::find_by_uuid(id, &conn).await
-            && headers.principal.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), &conn).await.write
+            && headers.principal.access_to_secret(&secret, &conn).await.write
         {
+            if headers.principal.is_member_in(&secret.org_uuid, &conn).await {
+                unconnected_only.insert(secret.uuid.clone());
+            }
             allowed.push(secret);
         }
     }
-    let done = SmSecret::trash(&allowed, &conn).await?;
+    let done = SmSecret::trash(&allowed, &unconnected_only, &conn).await?;
     for secret in allowed.iter().filter(|secret| done.contains(&secret.uuid)) {
         log_secret_event(EventType::SecretDeleted, &secret.uuid, &secret.org_uuid, &headers, &conn).await;
     }
     Ok(bulk_results(&ids, &done))
 }
 
+/// What the trash of the organization shows a member: the secrets of projects they can write which aren't connected.
+async fn member_trash(
+    principal: &SmPrincipal,
+    org_id: &OrganizationId,
+    conn: &DbConn,
+) -> Vec<(SmSecretInfo, SmAccess)> {
+    let connected = SmSecretLink::secrets_in_org(org_id, conn).await;
+    let mut secrets = Vec::new();
+    for secret in SmSecretInfo::find_trashed_by_org(org_id, conn).await {
+        let access = principal.access_to(org_id, secret.project_uuid.as_ref(), conn).await;
+        if access.for_secret(true, connected.contains(&secret.uuid)).write {
+            secrets.push((secret, access));
+        }
+    }
+    secrets
+}
+
 #[get("/secrets/<org_id>/trash")]
 async fn get_trash(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
     let headers = SmHeaders::from(headers);
-    check_admin(&headers.principal, &org_id, &conn).await?;
+    let principal = &headers.principal;
+    if !principal.belongs_to(&org_id, &conn).await {
+        not_found!("No access to the Secrets Manager of the organization")
+    }
     // With the projects they return to when they are restored
     let projects = SmProject::find_by_org(&org_id, &conn).await;
-    let secrets: Vec<_> = SmSecretInfo::find_trashed_by_org(&org_id, &conn)
-        .await
-        .into_iter()
-        .map(|secret| (secret, SmAccess::FULL))
-        .collect();
+    let (secrets, member_connected) = if principal.is_member_in(&org_id, &conn).await {
+        (member_trash(principal, &org_id, &conn).await, Some(HashSet::new()))
+    } else {
+        let secrets = SmSecretInfo::find_trashed_by_org(&org_id, &conn).await;
+        (secrets.into_iter().map(|secret| (secret, SmAccess::FULL)).collect(), None)
+    };
     // Without the connections, they only matter again after a restore
-    Ok(Json(secrets_with_projects(&headers.principal, &secrets, &projects, &HashMap::new())))
+    let connections = HashMap::new();
+    Ok(Json(secrets_with_projects(principal, &secrets, &projects, &connections, member_connected.as_ref())))
 }
 
 #[post("/secrets/<org_id>/trash/restore", data = "<ids>")]
@@ -758,9 +812,24 @@ async fn restore_secrets(
     conn: DbConn,
 ) -> EmptyResult {
     let headers = SmHeaders::from(headers);
-    check_admin(&headers.principal, &org_id, &conn).await?;
+    let principal = &headers.principal;
+    if !principal.belongs_to(&org_id, &conn).await {
+        not_found!("No access to the Secrets Manager of the organization")
+    }
     let ids = unique_ids(&ids)?;
-    if !SmSecret::restore(&ids, &org_id, &conn).await? {
+    let restored = if principal.is_member_in(&org_id, &conn).await {
+        let listed: HashMap<SmSecretId, SmProjectId> = member_trash(principal, &org_id, &conn)
+            .await
+            .into_iter()
+            .filter_map(|(secret, _)| Some((secret.uuid, secret.project_uuid?)))
+            .collect();
+        let allowed: HashMap<&SmSecretId, SmProjectId> =
+            ids.iter().filter_map(|id| Some((*id, listed.get(*id)?.clone()))).collect();
+        allowed.len() == ids.len() && SmSecret::restore_unconnected(&allowed, &org_id, &conn).await?
+    } else {
+        SmSecret::restore(&ids, &org_id, &conn).await?
+    };
+    if !restored {
         not_found!("Not all of the secrets are in the trash of the organization")
     }
     for id in ids {
@@ -811,18 +880,19 @@ async fn get_secret_versions(secret_id: SmSecretId, headers: SmHeaders, conn: Db
     let Some(secret) = SmSecret::find_by_uuid(&secret_id, &conn).await else {
         not_found!("Secret doesn't exist")
     };
-    if !headers.principal.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), &conn).await.read {
+    if !headers.principal.access_to_secret(&secret, &conn).await.read {
         not_found!("No access to the secret")
     }
     let versions = SmSecretVersion::find_by_secret(&secret.uuid, &conn).await;
     // It hands out values, like getting the secret itself
     log_secret_read(&secret, &headers, &conn).await?;
-    let is_person = matches!(headers.principal, SmPrincipal::User(_));
+    // Only Owners and Admins get to know that, not members or machine accounts
+    let is_admin = headers.principal.is_admin_of(&secret.org_uuid, &conn).await;
     let versions: Vec<Value> = versions
         .iter()
         .map(|version| {
             let mut json = version.to_json();
-            if is_person {
+            if is_admin {
                 json["fromVault"] = Value::Bool(version.from_vault);
             }
             json
@@ -854,7 +924,7 @@ async fn restore_secret_version(
     let Some(mut secret) = SmSecret::find_by_uuid(&secret_id, &conn).await else {
         not_found!("Secret doesn't exist")
     };
-    let access = headers.principal.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), &conn).await;
+    let access = headers.principal.access_to_secret(&secret, &conn).await;
     if !access.write {
         not_found!("No write access to the secret")
     }
@@ -867,6 +937,7 @@ async fn restore_secret_version(
         expiry_date: version.expiry_date,
         from_vault: version.from_vault,
         last_known_revision: parse_last_known_revision(data.last_known_revision_date.as_deref())?,
+        unconnected_only: headers.principal.is_member_in(&secret.org_uuid, &conn).await,
         vault_password: check_vault_password(data.vault_password, true, &headers.principal)?,
         ..SmSecretChange::default()
     };
@@ -1122,6 +1193,125 @@ async fn revoke_access_tokens(
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectPoliciesData {
+    user_granted_policy_requests: Vec<PersonPolicyData<MembershipId>>,
+    group_granted_policy_requests: Vec<PersonPolicyData<GroupId>>,
+    /// Ours: the `accessVersion` the change is based on, exactly as the server sent it
+    last_known_access_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonPolicyData<T> {
+    granted_id: T,
+    read: bool,
+    write: bool,
+}
+
+/// Whether the members and groups are of the organization is checked when they are saved.
+fn check_project_policies(data: ProjectPoliciesData) -> ApiResult<SmProjectAccess> {
+    let members = data.user_granted_policy_requests;
+    let groups = data.group_granted_policy_requests;
+    check_count(members.len() + groups.len())?;
+    if !groups.is_empty() && !sm_groups_enabled() {
+        err!("Groups are not enabled")
+    }
+    let requests = members
+        .into_iter()
+        .map(|r| (SmSubject::Member(r.granted_id), r.read, r.write))
+        .chain(groups.into_iter().map(|r| (SmSubject::Group(r.granted_id), r.read, r.write)));
+    let mut access = SmProjectAccess::default();
+    for (subject, read, write) in requests {
+        if !read {
+            err!("Resources must be granted read access")
+        }
+        if access.entries.insert(subject, write).is_some() {
+            err!("Resources must be unique")
+        }
+    }
+    Ok(access)
+}
+
+fn project_policies_json(access: &SmProjectAccess) -> Json<Value> {
+    let mut members = Vec::new();
+    let mut groups = Vec::new();
+    for (subject, can_write) in &access.entries {
+        match subject {
+            SmSubject::Member(id) => members.push((id.to_string(), *can_write)),
+            SmSubject::Group(id) => groups.push((id.to_string(), *can_write)),
+        }
+    }
+    let policies = |mut entries: Vec<(String, bool)>, id_name: &str| -> Vec<Value> {
+        entries.sort_unstable();
+        entries.into_iter().map(|(id, write)| json!({id_name: id, "read": true, "write": write})).collect()
+    };
+    Json(json!({
+        "userGrantedPolicies": policies(members, "organizationUserId"),
+        "groupGrantedPolicies": policies(groups, "groupId"),
+        "accessVersion": access.version(),
+        "object": "ProjectGrantedPoliciesPermissionDetails",
+    }))
+}
+
+/// The project, if the user may manage who has access to it.
+async fn managed_project(id: &SmProjectId, headers: &SmHeaders, conn: &DbConn) -> ApiResult<SmProject> {
+    let Some(project) = SmProject::find_by_uuid(id, conn).await else {
+        not_found!("Project doesn't exist")
+    };
+    check_admin(&headers.principal, &project.org_uuid, conn).await?;
+    Ok(project)
+}
+
+/// Their web vault reads the profile again, which says whether they have the Secrets Manager.
+async fn sync_people(user_ids: HashSet<UserId>, conn: &DbConn, nt: &Notify<'_>) {
+    for user_id in user_ids {
+        User::update_uuid_revision(&user_id, conn).await;
+        if let Some(user) = User::find_by_uuid(&user_id, conn).await {
+            nt.send_user_update(UpdateType::SyncVault, &user, None, conn).await;
+        }
+    }
+}
+
+#[get("/projects/<project_id>/granted-policies")]
+async fn get_project_policies(project_id: SmProjectId, headers: Headers, conn: DbConn) -> JsonResult {
+    let headers = SmHeaders::from(headers);
+    let project = managed_project(&project_id, &headers, &conn).await?;
+    Ok(project_policies_json(&SmProjectAccess::find(&project, &conn).await))
+}
+
+#[put("/projects/<project_id>/granted-policies", data = "<data>")]
+async fn put_project_policies(
+    project_id: SmProjectId,
+    data: Json<ProjectPoliciesData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let headers = SmHeaders::from(headers);
+    let project = managed_project(&project_id, &headers, &conn).await?;
+    let mut data = data.into_inner();
+    let known = data.last_known_access_version.take();
+    let access = check_project_policies(data)?;
+    let before = match access.replace(&project, known, &conn).await? {
+        Ok(before) => before,
+        Err(SmUpdate::Conflict) => {
+            err_code!("The access was changed in the meantime. Get it again and repeat the change.", 409)
+        }
+        Err(_) => not_found!("The project, a member or a group doesn't exist in this organization"),
+    };
+
+    let mut people = HashSet::new();
+    for subject in before.changed(&access) {
+        let target = SmEventTarget::ProjectAccess(&project.uuid, &subject);
+        log_sm_event(EventType::ProjectAccessChanged, target, &project.org_uuid, &headers, &conn).await;
+        people.extend(subject.user_ids(&project.org_uuid, &conn).await);
+    }
+    sync_people(people, &conn, &nt).await;
+    Ok(project_policies_json(&access))
+}
+
 /// Both ends are optional, like upstream: without them it is the last 30 days.
 #[derive(FromForm)]
 struct SmEventRange {
@@ -1175,12 +1365,12 @@ mod tests {
     use super::*;
     use crate::api::notifications::{WS_USERS, WebSocketUsers};
     #[cfg(sqlite)]
+    use crate::db::models::{SmEditor, secrets_manager_test_flag as sm_test_flag};
+    #[cfg(sqlite)]
     use crate::{
         auth::ClientIp,
         db::{
-            models::{
-                Collection, CollectionCipher, CollectionId, CollectionUser, Device, Membership, MembershipType, User,
-            },
+            models::{Collection, CollectionCipher, CollectionId, CollectionUser, Device, Membership, MembershipType},
             test_db,
         },
     };
@@ -1235,7 +1425,7 @@ mod tests {
             // All but the one in the project `kept`
             let trashed: Vec<SmSecret> =
                 secrets.iter().filter(|s| s.project_uuid.as_ref() != Some(&kept.uuid)).cloned().collect();
-            assert_eq!(SmSecret::trash(&trashed, &conn).await.unwrap().len(), 4);
+            assert_eq!(SmSecret::trash(&trashed, &HashSet::new(), &conn).await.unwrap().len(), 4);
             SmProject::delete(std::slice::from_ref(deleted), &conn).await.unwrap();
 
             let trash = get_trash(org.clone(), headers(&owner, &conn).await, db.conn()).await.unwrap().0;
@@ -1385,7 +1575,7 @@ mod tests {
     #[test]
     fn every_endpoint_tells_when_the_database_is_not_supported() {
         let routes = routes_with(false);
-        assert_eq!(routes.len(), 25);
+        assert_eq!(routes.len(), 27);
         let requests: Vec<_> = routes.iter().map(|r| (r.method, r.uri.path().replace(['<', '>'], ""))).collect();
         let client = rocket::local::blocking::Client::untracked(rocket_with_notify().mount("/", routes)).unwrap();
         for (method, path) in requests {
@@ -1882,5 +2072,794 @@ mod tests {
             restore_secrets(org.clone(), ids(), headers(&owner, &conn).await, db.conn()).await.unwrap();
             assert_eq!(get(&id, as_owner().await).await["link"]["state"], "vaultChanged");
         });
+    }
+
+    /// Members and groups with access to projects, through the routes.
+    #[cfg(sqlite)]
+    mod persons {
+        use super::*;
+        use crate::db::models::{Group, GroupUser, MembershipStatus};
+
+        const NOT_FOUND: &str = "Resource not found.";
+        const READ: SmAccess = SmAccess {
+            read: true,
+            write: false,
+        };
+        const CONNECT: &str = "Only an Owner or Admin can connect a secret to a vault entry";
+
+        fn data<T: serde::de::DeserializeOwned>(value: Value) -> Json<T> {
+            Json(serde_json::from_value(value).unwrap())
+        }
+
+        async fn person(org: &OrganizationId, role: MembershipType, conn: &DbConn) -> Membership {
+            test_db::member(conn, org, role, &[]).await.1
+        }
+
+        async fn project(org: &OrganizationId, conn: &DbConn) -> SmProject {
+            let project = SmProject::new(org.clone(), encrypted("project"));
+            project.insert(conn).await.unwrap();
+            project
+        }
+
+        async fn secret(project: &SmProject, conn: &DbConn) -> SmSecret {
+            let (key, value, note) = (encrypted("key"), encrypted("value"), encrypted("note"));
+            let secret = SmSecret::new(project.org_uuid.clone(), Some(project.uuid.clone()), key, value, note);
+            secret.insert(None, conn).await.unwrap();
+            secret
+        }
+
+        async fn group(org: &OrganizationId, members: &[&Membership], conn: &DbConn) -> Group {
+            let mut group = Group::new(org.clone(), "group".into(), false, None);
+            group.save(conn).await.unwrap();
+            for member in members {
+                GroupUser::new(group.uuid.clone(), member.uuid.clone()).save(conn).await.unwrap();
+            }
+            group
+        }
+
+        /// Without an Admin in between.
+        async fn give(project: &SmProject, entries: &[(SmSubject, bool)], conn: &DbConn) {
+            let mut access = SmProjectAccess::find(project, conn).await;
+            access.entries.extend(entries.iter().cloned());
+            access.replace(project, None, conn).await.unwrap().unwrap();
+        }
+
+        fn of(member: &Membership) -> SmSubject {
+            SmSubject::Member(member.uuid.clone())
+        }
+
+        fn principal(member: &Membership) -> SmPrincipal {
+            SmPrincipal::User(member.user_uuid.clone())
+        }
+
+        async fn sm(member: &Membership, conn: &DbConn) -> SmHeaders {
+            headers(member, conn).await.into()
+        }
+
+        fn refused<T>(result: ApiResult<T>, message: &str) {
+            match result {
+                Ok(_) => panic!("Expected: {message}"),
+                Err(error) => assert_eq!(error.message(), message),
+            }
+        }
+
+        fn errors(results: &Value) -> Vec<bool> {
+            results["data"].as_array().unwrap().iter().map(|r| !r["error"].is_null()).collect()
+        }
+
+        fn ids(list: &Value) -> HashSet<String> {
+            list.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_owned()).collect()
+        }
+
+        /// Everything a member could have changed.
+        async fn stored(secret: &SmSecret, conn: &DbConn) -> (Option<SmSecret>, usize, usize) {
+            let active = SmSecret::find_by_uuid(&secret.uuid, conn).await;
+            let versions = SmSecretVersion::find_by_secret(&secret.uuid, conn).await.len();
+            let trashed = SmSecretInfo::find_trashed_by_org(&secret.org_uuid, conn).await.len();
+            (active, versions, trashed)
+        }
+
+        /// All routes of one secret and its project answer as if there was nothing.
+        async fn assert_nothing(
+            member: &Membership,
+            project: &SmProject,
+            secret: &SmSecret,
+            db: &test_db::TestDb,
+            conn: &DbConn,
+        ) {
+            let rocket = rocket_with_notify();
+            let nt = || rocket::State::get(&rocket).unwrap();
+            let (org, id) = (&project.org_uuid, &secret.uuid);
+            let before = stored(secret, conn).await;
+
+            let listed = get_projects(org.clone(), sm(member, conn).await, db.conn()).await.unwrap().0;
+            assert_eq!(listed["data"], json!([]));
+            let listed = get_secrets(org.clone(), sm(member, conn).await, db.conn()).await.unwrap().0;
+            assert_eq!((&listed["secrets"], &listed["projects"]), (&json!([]), &json!([])));
+            let of_project = get_project_secrets(project.uuid.clone(), sm(member, conn).await, db.conn()).await;
+            refused(of_project, NOT_FOUND);
+            refused(get_secret(id.clone(), sm(member, conn).await, db.conn()).await, NOT_FOUND);
+            refused(get_secret_versions(id.clone(), sm(member, conn).await, db.conn()).await, NOT_FOUND);
+            let new = json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                "projectIds": [project.uuid]});
+            let posted = post_secret(org.clone(), data(new), sm(member, conn).await, db.conn()).await;
+            refused(posted, NOT_FOUND);
+            let change = data(json!({"value": encrypted("changed")}));
+            let put = put_secret(id.clone(), change, sm(member, conn).await, db.conn(), nt()).await;
+            refused(put, NOT_FOUND);
+            let version = data(json!({"versionId": "none"}));
+            let restored = restore_secret_version(id.clone(), version, sm(member, conn).await, db.conn(), nt()).await;
+            refused(restored, NOT_FOUND);
+            let deleted = delete_secrets(Json(vec![id.clone()]), sm(member, conn).await, db.conn()).await;
+            assert_eq!(errors(&deleted.unwrap().0), [true]);
+            refused(get_trash(org.clone(), headers(member, conn).await, db.conn()).await, NOT_FOUND);
+            let restored =
+                restore_secrets(org.clone(), Json(vec![id.clone()]), headers(member, conn).await, db.conn()).await;
+            refused(restored, NOT_FOUND);
+            assert!(stored(secret, conn).await == before);
+        }
+
+        /// All routes which are only for Owners and Admins.
+        async fn assert_no_admin(
+            member: &Membership,
+            project: &SmProject,
+            account: &SmServiceAccount,
+            db: &test_db::TestDb,
+            conn: &DbConn,
+        ) {
+            let rocket = rocket_with_notify();
+            let nt = || rocket::State::get(&rocket).unwrap();
+            let (org, pid, aid) = (&project.org_uuid, &project.uuid, &account.uuid);
+            let h = async || headers(member, conn).await;
+            let name = || data(json!({"name": encrypted("new")}));
+
+            refused(post_project(org.clone(), name(), h().await, db.conn()).await, NOT_FOUND);
+            refused(put_project(pid.clone(), name(), h().await, db.conn()).await, NOT_FOUND);
+            let deleted = delete_projects(Json(vec![pid.clone()]), h().await, db.conn(), nt()).await;
+            assert_eq!(errors(&deleted.unwrap().0), [true]);
+            refused(empty_trash(org.clone(), Json(Vec::new()), h().await, db.conn()).await, NOT_FOUND);
+            refused(get_service_accounts(org.clone(), h().await, db.conn()).await, NOT_FOUND);
+            let new = data(json!({"name": encrypted("new")}));
+            refused(post_service_account(org.clone(), new, h().await, db.conn()).await, NOT_FOUND);
+            refused(put_service_account(aid.clone(), name(), h().await, db.conn()).await, NOT_FOUND);
+            let deleted = delete_service_accounts(Json(vec![aid.clone()]), h().await, db.conn()).await;
+            assert_eq!(errors(&deleted.unwrap().0), [true]);
+            refused(get_granted_policies(aid.clone(), h().await, db.conn()).await, NOT_FOUND);
+            let none = data(json!({"projectGrantedPolicyRequests": []}));
+            refused(put_granted_policies(aid.clone(), none, h().await, db.conn()).await, NOT_FOUND);
+            refused(get_access_tokens(aid.clone(), h().await, db.conn()).await, NOT_FOUND);
+            let token =
+                data(json!({"name": encrypted("t"), "encryptedPayload": encrypted("p"), "key": encrypted("k")}));
+            refused(post_access_token(aid.clone(), token, h().await, db.conn()).await, NOT_FOUND);
+            let none = data(json!({"ids": []}));
+            refused(revoke_access_tokens(aid.clone(), none, h().await, db.conn()).await, NOT_FOUND);
+            let range = SmEventRange {
+                start: None,
+                end: None,
+                continuation_token: None,
+            };
+            refused(get_sm_events(org.clone(), range, h().await, db.conn()).await, NOT_FOUND);
+            refused(get_project_policies(pid.clone(), h().await, db.conn()).await, NOT_FOUND);
+            let none = data(json!({"userGrantedPolicyRequests": [], "groupGrantedPolicyRequests": []}));
+            refused(put_project_policies(pid.clone(), none, h().await, db.conn(), nt()).await, NOT_FOUND);
+            assert_eq!(SmProject::find_by_uuid(pid, conn).await.unwrap().name, project.name);
+            assert!(SmServiceAccount::find_by_uuid(aid, conn).await.is_some());
+        }
+
+        #[test]
+        fn a_member_without_an_entry_has_nothing() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let other = test_db::organization(&conn).await.uuid;
+                let (project, elsewhere) = (project(&org, &conn).await, project(&org, &conn).await);
+                let secret = secret(&project, &conn).await;
+                let account = SmServiceAccount::new(org.clone(), encrypted("machine"));
+                account.insert(&[], &conn).await.unwrap();
+
+                for role in [MembershipType::User, MembershipType::Manager, MembershipType::Custom] {
+                    let member = person(&org, role, &conn).await;
+                    assert_nothing(&member, &project, &secret, db, &conn).await;
+                    assert_no_admin(&member, &project, &account, db, &conn).await;
+                    // An entry for another project gives nothing here, and nothing of the Admin's
+                    give(&elsewhere, &[(of(&member), true)], &conn).await;
+                    let of_project =
+                        get_project_secrets(project.uuid.clone(), sm(&member, &conn).await, db.conn()).await;
+                    refused(of_project, NOT_FOUND);
+                    let got = get_secret(secret.uuid.clone(), sm(&member, &conn).await, db.conn()).await;
+                    refused(got, NOT_FOUND);
+                    assert_no_admin(&member, &elsewhere, &account, db, &conn).await;
+                }
+
+                // Members and Admins of another organization
+                for role in [MembershipType::User, MembershipType::Admin, MembershipType::Owner] {
+                    let stranger = person(&other, role, &conn).await;
+                    // Neither does an entry which names them, such as one left behind
+                    let uuid = stranger.uuid.clone();
+                    let pid = project.uuid.clone();
+                    conn.run(move |c| {
+                        use crate::db::schema::sm_user_access_policies as p;
+                        diesel::RunQueryDsl::execute(
+                            diesel::insert_into(p::table).values((
+                                diesel::ExpressionMethods::eq(p::member_uuid, uuid),
+                                diesel::ExpressionMethods::eq(p::project_uuid, pid),
+                                diesel::ExpressionMethods::eq(p::can_write, true),
+                            )),
+                            c,
+                        )
+                        .unwrap();
+                    })
+                    .await;
+                    assert_nothing(&stranger, &project, &secret, db, &conn).await;
+                    assert_no_admin(&stranger, &project, &account, db, &conn).await;
+                }
+                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 0);
+            });
+        }
+
+        #[test]
+        fn a_member_with_read_reads_and_changes_nothing() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let (project, hidden) = (project(&org, &conn).await, project(&org, &conn).await);
+                let (secret_, other) = (secret(&project, &conn).await, secret(&hidden, &conn).await);
+                let trashed = secret(&project, &conn).await;
+                SmSecret::trash(std::slice::from_ref(&trashed), &HashSet::new(), &conn).await.unwrap();
+                give(&project, &[(of(&member), false)], &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+                let id = &secret_.uuid;
+
+                let listed = get_projects(org.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                assert_eq!(ids(&listed["data"]), HashSet::from([project.uuid.to_string()]));
+                assert_eq!((&listed["data"][0]["read"], &listed["data"][0]["write"]), (&json!(true), &json!(false)));
+                let listed = get_secrets(org.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                assert_eq!(ids(&listed["secrets"]), HashSet::from([id.to_string()]));
+                assert_eq!(ids(&listed["projects"]), HashSet::from([project.uuid.to_string()]));
+                let json = get_secret(id.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                assert_eq!(json["value"], secret_.value);
+                assert_eq!(
+                    (&json["write"], &json["connected"], &json["link"]),
+                    (&json!(false), &json!(false), &Value::Null)
+                );
+                assert!(json.get("valueFromVault").is_none() && json.get("vaultEntry").is_none());
+                get_secret_versions(id.clone(), sm(&member, &conn).await, db.conn()).await.unwrap();
+                let of_other = get_secret(other.uuid.clone(), sm(&member, &conn).await, db.conn()).await;
+                refused(of_other, NOT_FOUND);
+                let of_hidden = get_project_secrets(hidden.uuid.clone(), sm(&member, &conn).await, db.conn()).await;
+                refused(of_hidden, NOT_FOUND);
+
+                let before = stored(&secret_, &conn).await;
+                let new = json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                    "projectIds": [project.uuid]});
+                refused(post_secret(org.clone(), data(new), sm(&member, &conn).await, db.conn()).await, NOT_FOUND);
+                let change = data(json!({"value": encrypted("changed")}));
+                refused(put_secret(id.clone(), change, sm(&member, &conn).await, db.conn(), nt()).await, NOT_FOUND);
+                let version = data(json!({"versionId": "none"}));
+                let restored =
+                    restore_secret_version(id.clone(), version, sm(&member, &conn).await, db.conn(), nt()).await;
+                refused(restored, NOT_FOUND);
+                let deleted = delete_secrets(Json(vec![id.clone()]), sm(&member, &conn).await, db.conn()).await;
+                assert_eq!(errors(&deleted.unwrap().0), [true]);
+                // The Secrets Manager with an empty trash
+                let trash = get_trash(org.clone(), headers(&member, &conn).await, db.conn()).await.unwrap().0;
+                assert_eq!(trash["secrets"], json!([]));
+                let ids = Json(vec![trashed.uuid.clone()]);
+                let restored = restore_secrets(org.clone(), ids, headers(&member, &conn).await, db.conn()).await;
+                refused(restored, NOT_FOUND);
+                assert!(stored(&secret_, &conn).await == before);
+            });
+        }
+
+        #[test]
+        fn a_member_with_write_changes_what_is_writable_only() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let (first, second) = (project(&org, &conn).await, project(&org, &conn).await);
+                let (read, hidden) = (project(&org, &conn).await, project(&org, &conn).await);
+                give(&first, &[(of(&member), true)], &conn).await;
+                give(&second, &[(of(&member), true)], &conn).await;
+                give(&read, &[(of(&member), false)], &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+                let body = |projects: Value| {
+                    json!({"key": encrypted("k"), "value": encrypted("v"), "note": encrypted("n"),
+                        "projectIds": projects})
+                };
+                let post =
+                    async |body: Value| post_secret(org.clone(), data(body), sm(&member, &conn).await, db.conn()).await;
+                let created = post(body(json!([first.uuid]))).await.unwrap().0;
+                assert_eq!((&created["write"], &created["connected"]), (&json!(true), &json!(false)));
+                assert!(created.get("valueFromVault").is_none());
+                let id = SmSecretId::from(created["id"].as_str().unwrap().to_owned());
+                let put = async |body: Value| {
+                    put_secret(id.clone(), data(body), sm(&member, &conn).await, db.conn(), nt()).await
+                };
+                let created_secret = SmSecret::find_by_uuid(&id, &conn).await.unwrap();
+                assert_eq!(created_secret.org_uuid, org);
+
+                for projects in [json!([]), json!([read.uuid]), json!([hidden.uuid])] {
+                    refused(post(body(projects.clone())).await, NOT_FOUND);
+                    let before = stored(&created_secret, &conn).await;
+                    refused(put(json!({"projectIds": projects, "value": encrypted("moved")})).await, NOT_FOUND);
+                    assert!(stored(&created_secret, &conn).await == before);
+                }
+                let mut without_project = body(json!(null));
+                without_project.as_object_mut().unwrap().remove("projectIds");
+                refused(post(without_project).await, NOT_FOUND);
+                let link = json!({"cipherId": "c", "field": "password", "cipherRevisionDate": "2027-01-01T00:00:00Z"});
+                for link in [link, Value::Null] {
+                    let mut with_link = body(json!([first.uuid]));
+                    with_link["link"] = link.clone();
+                    refused(post(with_link).await, CONNECT);
+                    refused(put(json!({"link": link})).await, CONNECT);
+                }
+                let password = json!({"password": encrypted("p"), "lastKnownRevisionDate": "2027-01-01T00:00:00Z"});
+                let with_password = put(json!({"value": encrypted("v"), "vaultPassword": password})).await;
+                refused(with_password, "Only a machine account can change a vault entry together with a secret");
+
+                let moved = put(json!({"projectIds": [second.uuid], "value": encrypted("new")})).await.unwrap().0;
+                assert_eq!((&moved["write"], &moved["link"]), (&json!(true), &Value::Null));
+                let versions = get_secret_versions(id.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                assert!(versions["data"][0].get("fromVault").is_none());
+                assert_eq!(versions["data"][0]["editorOrganizationUserId"], json!(member.uuid));
+                let version = data(json!({"versionId": versions["data"][0]["id"]}));
+                restore_secret_version(id.clone(), version, sm(&member, &conn).await, db.conn(), nt()).await.unwrap();
+                assert_eq!(SmSecret::find_by_uuid(&id, &conn).await.unwrap().value, encrypted("v"));
+
+                let deleted = delete_secrets(Json(vec![id.clone()]), sm(&member, &conn).await, db.conn()).await;
+                assert_eq!(errors(&deleted.unwrap().0), [false]);
+                // One which a member can't write, and one without a project
+                let foreign = secret(&read, &conn).await;
+                let orphan = secret(&first, &conn).await;
+                SmSecret::trash(&[foreign.clone(), orphan.clone()], &HashSet::new(), &conn).await.unwrap();
+                let orphan_uuid = orphan.uuid.clone();
+                conn.run(move |c| {
+                    use crate::db::schema::sm_secrets as s;
+                    use diesel::{ExpressionMethods as _, QueryDsl as _, RunQueryDsl as _};
+                    diesel::update(s::table.filter(s::uuid.eq(orphan_uuid)))
+                        .set(s::project_uuid.eq(None::<SmProjectId>))
+                        .execute(c)
+                        .unwrap();
+                })
+                .await;
+                let trash = get_trash(org.clone(), headers(&member, &conn).await, db.conn()).await.unwrap().0;
+                assert_eq!(ids(&trash["secrets"]), HashSet::from([id.to_string()]));
+                let restore = async |which: Vec<SmSecretId>| {
+                    restore_secrets(org.clone(), Json(which), headers(&member, &conn).await, db.conn()).await
+                };
+                for other in [&foreign.uuid, &orphan.uuid] {
+                    refused(restore(vec![id.clone(), other.clone()]).await, NOT_FOUND);
+                    assert_eq!(SmSecretInfo::find_trashed_by_org(&org, &conn).await.len(), 3);
+                }
+                let emptied = empty_trash(org.clone(), Json(Vec::new()), headers(&member, &conn).await, db.conn());
+                refused(emptied.await, NOT_FOUND);
+                restore(vec![id.clone()]).await.unwrap();
+                assert!(SmSecret::find_by_uuid(&id, &conn).await.is_some());
+            });
+        }
+        #[test]
+        fn a_connected_secret_is_read_only_for_a_member() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let other = test_db::organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let owner = person(&org, MembershipType::Owner, &conn).await;
+                let project = project(&org, &conn).await;
+                give(&project, &[(of(&member), true)], &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+
+                // A connection which counts, and one which doesn't
+                for (cipher_org, counts) in [(&org, true), (&other, false)] {
+                    let cipher = entry(Some(&org), None, &conn).await;
+                    let mut by_member = secret(&project, &conn).await;
+                    let id = by_member.uuid.clone();
+                    let mut by_admin = by_member.clone();
+                    let connect = SmSecretChange {
+                        value: Some(encrypted("connected")),
+                        link: SmLinkChange::Sync(SmLinkRequest {
+                            cipher_uuid: cipher.uuid.clone(),
+                            field: SmLinkField::Password,
+                            field_name: None,
+                            cipher_revision: cipher.updated_at,
+                            kept_different: false,
+                        }),
+                        ..SmSecretChange::default()
+                    };
+                    let connected = by_admin.update(connect, SmEditor::default(), &conn).await.unwrap().0;
+                    assert_eq!(connected, SmUpdate::Done);
+                    if !counts {
+                        let mut moved = Cipher::find_by_uuid(&cipher.uuid, &conn).await.unwrap();
+                        moved.organization_uuid = Some(cipher_org.clone());
+                        moved.save(&conn).await.unwrap();
+                    }
+
+                    // The check came before the Admin connected it
+                    let late = SmSecretChange {
+                        key: Some(encrypted("late")),
+                        unconnected_only: true,
+                        ..SmSecretChange::default()
+                    };
+                    let refused_late = by_member.update(late, SmEditor::default(), &conn).await.unwrap().0;
+                    assert_eq!(refused_late, SmUpdate::Gone);
+                    let only = HashSet::from([id.clone()]);
+                    let trashed = SmSecret::trash(std::slice::from_ref(&by_member), &only, &conn).await.unwrap();
+                    assert!(trashed.is_empty());
+
+                    let before = stored(&by_member, &conn).await;
+                    let json = get_secret(id.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                    assert_eq!((&json["write"], &json["connected"]), (&json!(false), &json!(true)));
+                    assert_eq!((&json["link"], &json["outdated"]), (&Value::Null, &json!(false)));
+                    assert!(json.get("valueFromVault").is_none() && json.get("vaultEntry").is_none());
+                    let listed = get_secrets(org.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                    let in_list = listed["secrets"].as_array().unwrap().iter().find(|s| s["id"] == *id).unwrap();
+                    assert_eq!((&in_list["write"], &in_list["connected"]), (&json!(false), &json!(true)));
+                    assert_eq!(in_list["link"], Value::Null);
+                    let versions =
+                        get_secret_versions(id.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
+                    assert!(versions["data"][0].get("fromVault").is_none());
+
+                    for change in [
+                        json!({"value": encrypted("x")}),
+                        json!({"key": encrypted("x")}),
+                        json!({"note": encrypted("x")}),
+                        json!({"projectIds": [project.uuid]}),
+                        json!({"link": null}),
+                    ] {
+                        let put = put_secret(id.clone(), data(change), sm(&member, &conn).await, db.conn(), nt()).await;
+                        refused(put, NOT_FOUND);
+                    }
+                    let version = data(json!({"versionId": versions["data"][0]["id"]}));
+                    let restored =
+                        restore_secret_version(id.clone(), version, sm(&member, &conn).await, db.conn(), nt()).await;
+                    refused(restored, NOT_FOUND);
+                    let deleted = delete_secrets(Json(vec![id.clone()]), sm(&member, &conn).await, db.conn()).await;
+                    assert_eq!(errors(&deleted.unwrap().0), [true]);
+                    assert!(stored(&by_member, &conn).await == before);
+
+                    // In the trash
+                    let current = SmSecret::find_by_uuid(&id, &conn).await.unwrap();
+                    SmSecret::trash(&[current], &HashSet::new(), &conn).await.unwrap();
+                    let trash = get_trash(org.clone(), headers(&member, &conn).await, db.conn()).await.unwrap().0;
+                    let connected_id = id.to_string();
+                    assert!(!ids(&trash["secrets"]).contains(&connected_id));
+                    let which = Json(vec![id.clone()]);
+                    let restored = restore_secrets(org.clone(), which, headers(&member, &conn).await, db.conn()).await;
+                    refused(restored, NOT_FOUND);
+                    let expected = HashMap::from([(&id, project.uuid.clone())]);
+                    assert!(!SmSecret::restore_unconnected(&expected, &org, &conn).await.unwrap());
+                    assert!(SmSecret::find_by_uuid(&id, &conn).await.is_none());
+
+                    // The Admin gets what they got before
+                    let which = Json(vec![id.clone()]);
+                    restore_secrets(org.clone(), which, headers(&owner, &conn).await, db.conn()).await.unwrap();
+                    let json = get_secret(id.clone(), sm(&owner, &conn).await, db.conn()).await.unwrap().0;
+                    assert_eq!(json["write"], json!(true));
+                    assert_eq!(json["link"].is_object(), counts);
+                    assert!(json.get("connected").is_none() && json.get("valueFromVault").is_some());
+                }
+            });
+        }
+
+        #[test]
+        fn only_a_confirmed_membership_counts_and_groups_only_while_they_exist() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let project = project(&org, &conn).await;
+                let secret = secret(&project, &conn).await;
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let level =
+                    async |member: &Membership| principal(member).access_to(&org, Some(&project.uuid), &conn).await;
+
+                // The highest of the own entry and those of several groups
+                let mut member = person(&org, MembershipType::User, &conn).await;
+                let readers = group(&org, &[&member], &conn).await;
+                let writers = group(&org, &[&member], &conn).await;
+                let subjects = [SmSubject::Group(readers.uuid.clone()), SmSubject::Group(writers.uuid.clone())];
+                give(&project, &[(of(&member), false), (subjects[0].clone(), false)], &conn).await;
+                assert_eq!(level(&member).await, READ);
+                give(&project, &[(subjects[1].clone(), true)], &conn).await;
+                assert_eq!(level(&member).await, SmAccess::FULL);
+                assert_eq!(principal(&member).access_to(&org, None, &conn).await, SmAccess::NONE);
+                assert!(!principal(&member).is_admin_of(&org, &conn).await);
+
+                // Not confirmed, directly and through a group
+                let confirmed = member.status;
+                for status in [MembershipStatus::Invited as i32, MembershipStatus::Accepted as i32, confirmed - 128] {
+                    member.status = status;
+                    member.save(&conn).await.unwrap();
+                    assert_eq!(level(&member).await, SmAccess::NONE, "{status}");
+                    assert!(!member.can_access_secrets_manager(&conn).await);
+                    assert_nothing(&member, &project, &secret, db, &conn).await;
+                }
+                member.status = confirmed;
+                member.save(&conn).await.unwrap();
+                // The edit kept the entries
+                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 3);
+                assert_eq!(level(&member).await, SmAccess::FULL);
+
+                // Only through a group
+                let only_group = person(&org, MembershipType::User, &conn).await;
+                GroupUser::new(writers.uuid.clone(), only_group.uuid.clone()).save(&conn).await.unwrap();
+                assert_eq!(level(&only_group).await, SmAccess::FULL);
+                sm_test_flag::GROUPS_ENABLED.set(Some(false));
+                assert_eq!(level(&only_group).await, SmAccess::NONE);
+                assert_nothing(&only_group, &project, &secret, db, &conn).await;
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                GroupUser::delete_all_by_member(&only_group.uuid, &conn).await.unwrap();
+                assert_nothing(&only_group, &project, &secret, db, &conn).await;
+                GroupUser::new(writers.uuid.clone(), only_group.uuid.clone()).save(&conn).await.unwrap();
+                writers.delete(&org, &conn).await.unwrap();
+                assert_nothing(&only_group, &project, &secret, db, &conn).await;
+                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 2);
+
+                // A removed member
+                let removed = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
+                removed.delete(&conn).await.unwrap();
+                assert_nothing(&member, &project, &secret, db, &conn).await;
+                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 1);
+            });
+        }
+
+        /// Without foreign keys and without the cleanup, as another server could leave them.
+        #[test]
+        fn rows_which_stayed_give_nothing() {
+            test_db::run(async |db| {
+                use diesel::connection::SimpleConnection as _;
+
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let org = test_db::organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let grouped = person(&org, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                let group = group(&org, &[&grouped], &conn).await;
+                let entries = [(of(&member), true), (SmSubject::Group(group.uuid.clone()), true)];
+                give(&project, &entries, &conn).await;
+
+                for table in ["groups", "users_organizations", "sm_projects"] {
+                    conn.run(move |c| {
+                        c.batch_execute(&format!(
+                            "PRAGMA foreign_keys = OFF; CREATE TABLE kept AS SELECT * FROM {table}; DELETE FROM {table};"
+                        ))
+                    })
+                    .await
+                    .unwrap();
+                    for (person, gone) in [(&member, table != "groups"), (&grouped, true)] {
+                        let access = principal(person).access_to(&org, Some(&project.uuid), &conn).await;
+                        assert_eq!(access == SmAccess::NONE, gone, "{table}");
+                    }
+                    conn.run(move |c| {
+                        c.batch_execute(&format!("INSERT INTO {table} SELECT * FROM kept; DROP TABLE kept;"))
+                    })
+                    .await
+                    .unwrap();
+                }
+            });
+        }
+
+        #[test]
+        fn an_admin_manages_the_entries_of_a_project() {
+            test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let org = test_db::organization(&conn).await.uuid;
+                let other = test_db::organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let grouped = person(&org, MembershipType::User, &conn).await;
+                let foreign = person(&other, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                let team = group(&org, &[&grouped], &conn).await;
+                let foreign_group = group(&other, &[&foreign], &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+                let pid = &project.uuid;
+                let get = async || {
+                    get_project_policies(pid.clone(), headers(&admin, &conn).await, db.conn()).await.unwrap().0
+                };
+                let entry = |id: &str, read: bool, write: bool| json!({"grantedId": id, "read": read, "write": write});
+                let put = async |users: Vec<Value>, groups: Vec<Value>, known: Option<&Value>| {
+                    let body = json!({"userGrantedPolicyRequests": users, "groupGrantedPolicyRequests": groups,
+                        "lastKnownAccessVersion": known});
+                    let headers = headers(&admin, &conn).await;
+                    put_project_policies(pid.clone(), data(body), headers, db.conn(), nt()).await
+                };
+                let revision =
+                    async |member: &Membership| User::find_by_uuid(&member.user_uuid, &conn).await.unwrap().updated_at;
+                let events = async || {
+                    let (start, end) = (Utc::now() - TimeDelta::hours(1), Utc::now() + TimeDelta::hours(1));
+                    let (events, _) = Event::find_secrets_manager_by_org(
+                        &org,
+                        &start.naive_utc(),
+                        &end.naive_utc(),
+                        None,
+                        200,
+                        &conn,
+                    )
+                    .await;
+                    events.iter().map(Event::to_json).filter(|e| e["type"] == 2290).collect::<Vec<_>>()
+                };
+                let none = get().await;
+                assert_eq!((&none["userGrantedPolicies"], &none["groupGrantedPolicies"]), (&json!([]), &json!([])));
+                assert_eq!(none["object"], "ProjectGrantedPoliciesPermissionDetails");
+                assert_eq!(none["accessVersion"], crate::crypto::sha256_hex(b""));
+
+                let (member_id, team_id) = (member.uuid.to_string(), team.uuid.to_string());
+                let good = entry(&member_id, true, false);
+                refused(
+                    put(vec![entry(&member_id, false, true)], vec![], None).await,
+                    "Resources must be granted read access",
+                );
+                refused(put(vec![good.clone(), good.clone()], vec![], None).await, "Resources must be unique");
+                let many = vec![good.clone(); MAX_IDS + 1];
+                refused(put(many, vec![], None).await, "Only 500 entries are allowed at once");
+                for (users, groups) in [
+                    (vec![entry(&foreign.uuid.to_string(), true, true)], vec![]),
+                    (vec![entry("nobody", true, true)], vec![]),
+                    (vec![good.clone()], vec![entry(&foreign_group.uuid.to_string(), true, true)]),
+                    (vec![], vec![entry(&member_id, true, true)]),
+                ] {
+                    refused(put(users, groups, None).await, NOT_FOUND);
+                }
+                assert_eq!(get().await, none);
+                assert_eq!(events().await, Vec::<Value>::new());
+                assert!(!member.can_access_secrets_manager(&conn).await);
+
+                let before = (revision(&member).await, revision(&grouped).await, revision(&admin).await);
+                let saved = put(vec![good.clone()], vec![entry(&team_id, true, true)], Some(&none["accessVersion"]))
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!(saved, get().await);
+                assert_eq!(
+                    saved["userGrantedPolicies"],
+                    json!([{"organizationUserId": member_id, "read": true, "write": false}])
+                );
+                assert_eq!(saved["groupGrantedPolicies"], json!([{"groupId": team_id, "read": true, "write": true}]));
+                let lines = format!("group {team_id} 1\nuser {member_id} 0\n");
+                assert_eq!(saved["accessVersion"], crate::crypto::sha256_hex(lines.as_bytes()));
+                assert!(revision(&member).await > before.0 && revision(&grouped).await > before.1);
+                assert_eq!(revision(&admin).await, before.2);
+                assert_eq!(events().await.len(), 2);
+                let of_group = events().await.into_iter().find(|e| !e["groupId"].is_null()).unwrap();
+                assert_eq!((&of_group["groupId"], &of_group["projectId"]), (&json!(team_id), &json!(pid)));
+                assert_eq!(of_group["actingUserId"], json!(admin.user_uuid));
+
+                // An outdated dialog
+                let conflict = put(vec![], vec![], Some(&none["accessVersion"])).await;
+                refused(conflict, "The access was changed in the meantime. Get it again and repeat the change.");
+                assert_eq!(get().await, saved);
+                // Nothing changed, nothing logged
+                let unchanged = revision(&member).await;
+                put(vec![good.clone()], vec![entry(&team_id, true, true)], None).await.unwrap();
+                assert_eq!((events().await.len(), revision(&member).await), (2, unchanged));
+
+                // While groups are off their entries stay as they are
+                sm_test_flag::GROUPS_ENABLED.set(Some(false));
+                assert_eq!(get().await["groupGrantedPolicies"], json!([]));
+                refused(put(vec![], vec![entry(&team_id, true, true)], None).await, "Groups are not enabled");
+                put(vec![], vec![], None).await.unwrap();
+                assert!(!member.can_access_secrets_manager(&conn).await);
+                assert_eq!(events().await.len(), 3);
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                assert_eq!(get().await["groupGrantedPolicies"], saved["groupGrantedPolicies"]);
+
+                // Deleting the project syncs who had an entry, and removes the rows
+                let before = revision(&grouped).await;
+                let headers = headers(&admin, &conn).await;
+                delete_projects(Json(vec![pid.clone()]), headers, db.conn(), nt()).await.unwrap();
+                assert!(revision(&grouped).await > before);
+                assert_eq!(entry_rows(&conn).await, 0);
+                assert_eq!(events().await.len(), 3);
+                refused(put(vec![], vec![], None).await, NOT_FOUND);
+            });
+        }
+
+        async fn entry_rows(conn: &DbConn) -> i64 {
+            conn.run(|c| {
+                use crate::db::schema::{sm_group_access_policies, sm_user_access_policies};
+                use diesel::{QueryDsl as _, RunQueryDsl as _};
+                let members: i64 = sm_user_access_policies::table.count().get_result(c).unwrap();
+                let groups: i64 = sm_group_access_policies::table.count().get_result(c).unwrap();
+                members + groups
+            })
+            .await
+        }
+
+        #[test]
+        fn deleting_a_member_group_or_organization_removes_the_entries() {
+            test_db::run(async |db| {
+                use diesel::connection::SimpleConnection as _;
+
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                // Also without the foreign keys
+                conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
+                let org = test_db::organization(&conn).await;
+                let member = person(&org.uuid, MembershipType::User, &conn).await;
+                let stays = person(&org.uuid, MembershipType::User, &conn).await;
+                let project = project(&org.uuid, &conn).await;
+                let mut team = group(&org.uuid, &[&stays], &conn).await;
+                let doomed = group(&org.uuid, &[&member], &conn).await;
+                let entries = [
+                    (of(&member), true),
+                    (of(&stays), false),
+                    (SmSubject::Group(team.uuid.clone()), true),
+                    (SmSubject::Group(doomed.uuid.clone()), true),
+                ];
+                give(&project, &entries, &conn).await;
+                team.name = "renamed".into();
+                team.save(&conn).await.unwrap();
+                assert_eq!(entry_rows(&conn).await, 4);
+
+                Membership::find_by_uuid(&member.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                assert_eq!(entry_rows(&conn).await, 3);
+                doomed.delete(&org.uuid, &conn).await.unwrap();
+                assert_eq!(entry_rows(&conn).await, 2);
+                org.delete(&conn).await.unwrap();
+                assert_eq!(entry_rows(&conn).await, 0);
+            });
+        }
+
+        #[test]
+        fn the_profile_offers_the_secrets_manager_with_the_first_entry() {
+            test_db::run(async |db| {
+                use crate::db::{ACTIVE_DB_TYPE, DbConnType};
+
+                assert!(ACTIVE_DB_TYPE.set(DbConnType::Sqlite).is_ok());
+                let conn = db.conn();
+                let org = test_db::organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                for entries in [vec![], vec![(of(&member), false)], vec![]] {
+                    let access = SmProjectAccess {
+                        entries: entries.iter().cloned().collect(),
+                    };
+                    access.replace(&project, None, &conn).await.unwrap().unwrap();
+                    let expected = !entries.is_empty();
+                    assert_eq!(member.to_json(&conn).await["accessSecretsManager"], expected);
+                    let details = member.to_json_details_for_admin(false, false, &conn).await;
+                    assert_eq!(details["accessSecretsManager"], expected);
+                    assert_eq!(principal(&member).belongs_to(&org, &conn).await, expected);
+                }
+            });
+        }
+
+        /// They only take the login of a person, a machine account is refused before anything is looked up.
+        #[test]
+        fn a_machine_account_can_not_call_the_routes_for_entries() {
+            let folder = std::env::temp_dir().join(format!("vaultwarden-test-{}", crate::util::get_uuid()));
+            std::fs::create_dir(&folder).unwrap();
+            let env = [("DATA_FOLDER", folder.to_str().unwrap())];
+            test_db::run_with_env(&env, async |_| {
+                use crate::auth::{SmLoginJwtClaims, decode_sm_login, encode_jwt, initialize_keys};
+
+                initialize_keys().await.unwrap();
+                let account = SmServiceAccount::new(OrganizationId::from("org".to_owned()), "name".to_owned());
+                let (token, _) = SmAccessToken::new(account.uuid.clone(), "n".into(), "p".into(), "k".into(), None);
+                let jwt = encode_jwt(&SmLoginJwtClaims::new(&token, account.org_uuid.clone()));
+                assert!(decode_sm_login(&jwt).is_ok());
+
+                let rocket = rocket_with_notify().mount("/", routes![get_project_policies, put_project_policies]);
+                let client = rocket::local::asynchronous::Client::untracked(rocket).await.unwrap();
+                let bearer = rocket::http::Header::new("Authorization", format!("Bearer {jwt}"));
+                let body = r#"{"userGrantedPolicyRequests":[],"groupGrantedPolicyRequests":[]}"#;
+                for request in
+                    [client.get("/projects/p/granted-policies"), client.put("/projects/p/granted-policies").body(body)]
+                {
+                    let response = request.header(bearer.clone()).remote("127.0.0.1:1".parse().unwrap());
+                    assert_eq!(response.dispatch().await.status().code, 401);
+                }
+            });
+            std::fs::remove_dir_all(folder).unwrap();
+        }
     }
 }

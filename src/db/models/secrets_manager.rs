@@ -16,13 +16,15 @@ use serde_json::{Value, json};
 #[cfg(sqlite)]
 use crate::db::{ACTIVE_DB_TYPE, DbConnType};
 use crate::{
+    CONFIG,
     api::{ApiResult, EmptyResult},
     crypto,
     db::{
         DbConn, DbConnInner,
         schema::{
-            sm_access_policies, sm_access_tokens, sm_projects, sm_secret_links, sm_secret_versions, sm_secrets,
-            sm_service_accounts,
+            groups, groups_users, sm_access_policies, sm_access_tokens, sm_group_access_policies, sm_projects,
+            sm_secret_links, sm_secret_versions, sm_secrets, sm_service_accounts, sm_user_access_policies,
+            users_organizations,
         },
     },
     error::{Error, MapResult},
@@ -31,7 +33,7 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{
-    CipherId, Membership, MembershipId, OrganizationId, UserId,
+    CipherId, GroupId, Membership, MembershipId, MembershipStatus, OrganizationId, UserId,
     sm_secret_link::{SmConnection, SmLinkRequest, SmSecretLink, SmVaultPassword},
 };
 
@@ -46,6 +48,23 @@ pub fn sm_is_supported() -> bool {
 
 pub fn sm_unsupported_error() -> Error {
     Error::new_msg("The Secrets Manager is only available with a SQLite database")
+}
+
+/// Whether the entries of groups count, see `ORG_GROUPS_ENABLED`.
+pub fn sm_groups_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = test_flag::GROUPS_ENABLED.get() {
+        return enabled;
+    }
+    CONFIG.org_groups_enabled()
+}
+
+#[cfg(test)]
+pub mod test_flag {
+    thread_local! {
+        /// Overrides ORG_GROUPS_ENABLED for the tests running on this thread.
+        pub static GROUPS_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
 }
 
 /// The result of a transaction which rolls back with `RollbackTransaction` when it can't do all it was asked to.
@@ -146,6 +165,8 @@ pub struct SmSecretChange {
     pub link: SmLinkChange,
     /// Whether the value was in the vault when it was a value of this secret before. It is with a new `link` anyway.
     pub from_vault: bool,
+    /// For a member: refused if the secret is connected to a vault entry at the time of the change
+    pub unconnected_only: bool,
     /// Only a machine account can have this, with a `value`
     pub vault_password: Option<SmVaultPassword>,
 }
@@ -266,6 +287,22 @@ impl SmAccess {
         read: true,
         write: true,
     };
+
+    fn level(can_write: bool) -> Self {
+        Self {
+            read: true,
+            write: can_write,
+        }
+    }
+
+    /// A connected secret is read only for a member, whatever the level: its value is tied to a vault entry which the
+    /// member may not be able to write.
+    pub fn for_secret(self, is_member: bool, is_connected: bool) -> Self {
+        Self {
+            read: self.read,
+            write: self.write && !(is_member && is_connected),
+        }
+    }
 }
 
 /// Who is asking. All access decisions go through [`SmPrincipal::access_to`] and [`SmPrincipal::is_admin_of`].
@@ -291,7 +328,9 @@ impl SmPrincipal {
     /// What it may access there is still up to [`Self::access_to`].
     pub async fn belongs_to(&self, org_uuid: &OrganizationId, conn: &DbConn) -> bool {
         match self {
-            Self::User(_) => self.is_admin_of(org_uuid, conn).await,
+            Self::User(user_uuid) => {
+                self.is_admin_of(org_uuid, conn).await || !member_levels(user_uuid, org_uuid, conn).await.is_empty()
+            }
             Self::Machine {
                 org_uuid: own_org,
                 ..
@@ -326,9 +365,25 @@ impl SmPrincipal {
         }
     }
 
+    /// Whether it is a person who isn't an Owner or Admin there. What such a person may do has more limits, and they
+    /// get to know less.
+    pub async fn is_member_in(&self, org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        matches!(self, Self::User(_)) && !self.is_admin_of(org_uuid, conn).await
+    }
+
+    /// The access to one secret. Every decision about a secret goes through this.
+    pub async fn access_to_secret(&self, secret: &SmSecret, conn: &DbConn) -> SmAccess {
+        let access = self.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), conn).await;
+        if !access.write || !self.is_member_in(&secret.org_uuid, conn).await {
+            return access;
+        }
+        access.for_secret(true, SmSecretLink::exists(&secret.uuid, conn).await)
+    }
+
     /// The access to the secrets of a project, or to the secrets without a project for `None`:
     /// - An Owner or Admin has full access to everything in their own organization.
-    /// - Any other member has no access.
+    /// - Any other confirmed member has the highest of their own entry for that project and the entries of their
+    ///   groups. Without an entry, or without a project, they have none. For one secret see [`Self::access_to_secret`].
     /// - A machine account has the access its policy for that project grants, within its own organization. Without a
     ///   policy, or without a project, it has none.
     pub async fn access_to(
@@ -339,7 +394,13 @@ impl SmPrincipal {
     ) -> SmAccess {
         match self {
             Self::User(_) if self.is_admin_of(org_uuid, conn).await => SmAccess::FULL,
-            Self::User(_) => SmAccess::NONE,
+            Self::User(user_uuid) => {
+                let Some(project_uuid) = project_uuid else {
+                    return SmAccess::NONE;
+                };
+                let levels = member_levels(user_uuid, org_uuid, conn).await;
+                levels.get(project_uuid).map_or(SmAccess::NONE, |can_write| SmAccess::level(*can_write))
+            }
             Self::Machine {
                 service_account_uuid,
                 org_uuid: own_org,
@@ -355,15 +416,278 @@ impl SmPrincipal {
                     return SmAccess::NONE;
                 }
                 match SmAccessPolicy::find(service_account_uuid, project_uuid, conn).await {
-                    Some(policy) => SmAccess {
-                        read: true,
-                        write: policy.can_write,
-                    },
+                    Some(policy) => SmAccess::level(policy.can_write),
                     None => SmAccess::NONE,
                 }
             }
         }
     }
+}
+
+/// The projects a person has a level for as a confirmed member of the organization, and whether they may write there:
+/// the highest of their own entry and those of their groups. Entries only count while membership, group and project
+/// exist and are all of that organization, so that a row which was left behind gives nothing.
+pub(super) async fn member_levels(
+    user_uuid: &UserId,
+    org_uuid: &OrganizationId,
+    conn: &DbConn,
+) -> HashMap<SmProjectId, bool> {
+    let with_groups = sm_groups_enabled();
+    let entries: Vec<(SmProjectId, bool)> = conn
+        .run(move |conn| {
+            let confirmed = MembershipStatus::Confirmed as i32;
+            let mut entries: Vec<(SmProjectId, bool)> = sm_user_access_policies::table
+                .inner_join(
+                    users_organizations::table.on(users_organizations::uuid.eq(sm_user_access_policies::member_uuid)),
+                )
+                .inner_join(
+                    sm_projects::table.on(sm_projects::uuid
+                        .eq(sm_user_access_policies::project_uuid)
+                        .and(sm_projects::org_uuid.eq(users_organizations::org_uuid))),
+                )
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(confirmed))
+                .select((sm_user_access_policies::project_uuid, sm_user_access_policies::can_write))
+                .load(conn)
+                .expect("Error loading the access of a member");
+            if with_groups {
+                let of_groups: Vec<(SmProjectId, bool)> = sm_group_access_policies::table
+                    .inner_join(groups::table.on(groups::uuid.eq(sm_group_access_policies::group_uuid)))
+                    .inner_join(groups_users::table.on(groups_users::groups_uuid.eq(groups::uuid)))
+                    .inner_join(
+                        users_organizations::table.on(users_organizations::uuid
+                            .eq(groups_users::users_organizations_uuid)
+                            .and(users_organizations::org_uuid.eq(groups::organizations_uuid))),
+                    )
+                    .inner_join(
+                        sm_projects::table.on(sm_projects::uuid
+                            .eq(sm_group_access_policies::project_uuid)
+                            .and(sm_projects::org_uuid.eq(groups::organizations_uuid))),
+                    )
+                    .filter(users_organizations::user_uuid.eq(user_uuid))
+                    .filter(users_organizations::org_uuid.eq(org_uuid))
+                    .filter(users_organizations::status.eq(confirmed))
+                    .select((sm_group_access_policies::project_uuid, sm_group_access_policies::can_write))
+                    .load(conn)
+                    .expect("Error loading the access of the groups of a member");
+                entries.extend(of_groups);
+            }
+            entries
+        })
+        .await;
+
+    let mut levels = HashMap::new();
+    for (project_uuid, can_write) in entries {
+        *levels.entry(project_uuid).or_insert(false) |= can_write;
+    }
+    levels
+}
+
+/// Who an entry of a project is for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SmSubject {
+    Member(MembershipId),
+    Group(GroupId),
+}
+
+impl SmSubject {
+    /// The people whose access an entry for this is about.
+    pub async fn user_ids(&self, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<UserId> {
+        conn.run(move |conn| {
+            let members = users_organizations::table.filter(users_organizations::org_uuid.eq(org_uuid));
+            match self {
+                Self::Member(uuid) => {
+                    members.filter(users_organizations::uuid.eq(uuid)).select(users_organizations::user_uuid).load(conn)
+                }
+                Self::Group(uuid) => members
+                    .filter(
+                        users_organizations::uuid.eq_any(
+                            groups_users::table
+                                .filter(groups_users::groups_uuid.eq(uuid))
+                                .select(groups_users::users_organizations_uuid),
+                        ),
+                    )
+                    .select(users_organizations::user_uuid)
+                    .load(conn),
+            }
+            .expect("Error loading the people of an entry")
+        })
+        .await
+    }
+}
+
+/// The entries of members and groups for one project, with whether they may write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SmProjectAccess {
+    pub entries: HashMap<SmSubject, bool>,
+}
+
+impl SmProjectAccess {
+    /// Stands for exactly these entries, in whatever order. Like [`SmGrantedAccess::version`], it isn't stored.
+    pub fn version(&self) -> String {
+        let mut lines: Vec<String> = self
+            .entries
+            .iter()
+            .map(|(subject, can_write)| match subject {
+                SmSubject::Member(uuid) => format!("user {uuid} {}\n", u8::from(*can_write)),
+                SmSubject::Group(uuid) => format!("group {uuid} {}\n", u8::from(*can_write)),
+            })
+            .collect();
+        lines.sort_unstable();
+        crypto::sha256_hex(lines.concat().as_bytes())
+    }
+
+    /// Those which were added, removed or changed from `self` to `new`.
+    pub fn changed(&self, new: &Self) -> HashSet<SmSubject> {
+        self.entries
+            .keys()
+            .chain(new.entries.keys())
+            .filter(|subject| self.entries.get(subject) != new.entries.get(subject))
+            .cloned()
+            .collect()
+    }
+
+    /// Entries of groups are left out while groups are off.
+    pub async fn find(project: &SmProject, conn: &DbConn) -> Self {
+        let with_groups = sm_groups_enabled();
+        conn.run(move |conn| {
+            conn.transaction(|conn| Self::load(project, with_groups, conn))
+                .expect("Error loading the entries of a project")
+        })
+        .await
+    }
+
+    fn load(project: &SmProject, with_groups: bool, conn: &mut DbConnInner) -> Result<Self, DieselError> {
+        let members: Vec<(MembershipId, bool)> = sm_user_access_policies::table
+            .inner_join(
+                users_organizations::table.on(users_organizations::uuid.eq(sm_user_access_policies::member_uuid)),
+            )
+            .filter(sm_user_access_policies::project_uuid.eq(&project.uuid))
+            .filter(users_organizations::org_uuid.eq(&project.org_uuid))
+            .select((sm_user_access_policies::member_uuid, sm_user_access_policies::can_write))
+            .load(conn)?;
+        let mut entries: HashMap<SmSubject, bool> =
+            members.into_iter().map(|(uuid, can_write)| (SmSubject::Member(uuid), can_write)).collect();
+        if with_groups {
+            let of_groups: Vec<(GroupId, bool)> = sm_group_access_policies::table
+                .inner_join(groups::table.on(groups::uuid.eq(sm_group_access_policies::group_uuid)))
+                .filter(sm_group_access_policies::project_uuid.eq(&project.uuid))
+                .filter(groups::organizations_uuid.eq(&project.org_uuid))
+                .select((sm_group_access_policies::group_uuid, sm_group_access_policies::can_write))
+                .load(conn)?;
+            entries.extend(of_groups.into_iter().map(|(uuid, can_write)| (SmSubject::Group(uuid), can_write)));
+        }
+        Ok(Self {
+            entries,
+        })
+    }
+
+    /// Replaces all entries of the project, unless they aren't the `last_known_version` anymore. While groups are off,
+    /// those of groups stay as they are. [`SmUpdate::Gone`] if the project was deleted, or a member or group isn't of its
+    /// organization.
+    ///
+    /// Returns the entries from before, or why nothing was changed.
+    pub async fn replace(
+        &self,
+        project: &SmProject,
+        last_known_version: Option<String>,
+        conn: &DbConn,
+    ) -> ApiResult<Result<Self, SmUpdate>> {
+        let with_groups = sm_groups_enabled();
+        conn.run(move |conn| {
+            conn.transaction::<_, DieselError, _>(|conn| {
+                // Writes first, here without an effect, like `SmSecret::update`
+                let claimed = diesel::update(
+                    sm_projects::table
+                        .filter(sm_projects::uuid.eq(&project.uuid))
+                        .filter(sm_projects::org_uuid.eq(&project.org_uuid)),
+                )
+                .set(sm_projects::updated_at.eq(sm_projects::updated_at))
+                .execute(conn)?;
+                if claimed != 1 {
+                    return Ok(Err(SmUpdate::Gone));
+                }
+                let stored = Self::load(project, with_groups, conn)?;
+                if last_known_version.is_some_and(|known| known != stored.version()) {
+                    return Ok(Err(SmUpdate::Conflict));
+                }
+                for subject in self.entries.keys() {
+                    let found: i64 = match subject {
+                        SmSubject::Member(uuid) => users_organizations::table
+                            .filter(users_organizations::uuid.eq(uuid))
+                            .filter(users_organizations::org_uuid.eq(&project.org_uuid))
+                            .count()
+                            .get_result(conn)?,
+                        SmSubject::Group(uuid) if with_groups => groups::table
+                            .filter(groups::uuid.eq(uuid))
+                            .filter(groups::organizations_uuid.eq(&project.org_uuid))
+                            .count()
+                            .get_result(conn)?,
+                        SmSubject::Group(_) => 0,
+                    };
+                    if found != 1 {
+                        return Ok(Err(SmUpdate::Gone));
+                    }
+                }
+
+                diesel::delete(
+                    sm_user_access_policies::table.filter(sm_user_access_policies::project_uuid.eq(&project.uuid)),
+                )
+                .execute(conn)?;
+                if with_groups {
+                    diesel::delete(
+                        sm_group_access_policies::table
+                            .filter(sm_group_access_policies::project_uuid.eq(&project.uuid)),
+                    )
+                    .execute(conn)?;
+                }
+                for (subject, can_write) in &self.entries {
+                    match subject {
+                        SmSubject::Member(uuid) => diesel::insert_into(sm_user_access_policies::table)
+                            .values((
+                                sm_user_access_policies::member_uuid.eq(uuid),
+                                sm_user_access_policies::project_uuid.eq(&project.uuid),
+                                sm_user_access_policies::can_write.eq(*can_write),
+                            ))
+                            .execute(conn)?,
+                        SmSubject::Group(uuid) => diesel::insert_into(sm_group_access_policies::table)
+                            .values((
+                                sm_group_access_policies::group_uuid.eq(uuid),
+                                sm_group_access_policies::project_uuid.eq(&project.uuid),
+                                sm_group_access_policies::can_write.eq(*can_write),
+                            ))
+                            .execute(conn)?,
+                    };
+                }
+                Ok(Ok(stored))
+            })
+            .map_res("Error saving the entries of a project")
+        })
+        .await
+    }
+}
+
+/// For a membership which is deleted. Explicit, since not every connection enforces the foreign keys.
+pub(super) fn delete_entries_of_member(member_uuid: &MembershipId, conn: &mut DbConnInner) -> Result<(), DieselError> {
+    if has_tables(conn) {
+        diesel::delete(sm_user_access_policies::table.filter(sm_user_access_policies::member_uuid.eq(member_uuid)))
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
+/// The same for a group.
+pub(super) async fn delete_entries_of_group(group_uuid: &GroupId, conn: &DbConn) -> EmptyResult {
+    conn.run(move |conn| {
+        if !has_tables(conn) {
+            return Ok(());
+        }
+        diesel::delete(sm_group_access_policies::table.filter(sm_group_access_policies::group_uuid.eq(group_uuid)))
+            .execute(conn)
+            .map_res("Error removing the access of a group")
+    })
+    .await
 }
 
 impl SmProject {
@@ -440,15 +764,25 @@ impl SmProject {
     }
 
     /// Deletes all of them or, on an error, none. Their secrets stay, without a project, so only Owners and Admins can
-    /// reach them from then on. Returns the ones which still existed.
-    pub async fn delete(projects: &[Self], conn: &DbConn) -> ApiResult<HashSet<SmProjectId>> {
+    /// reach them from then on. Returns the ones which still existed, and the people who lost an entry for one of them.
+    pub async fn delete(projects: &[Self], conn: &DbConn) -> ApiResult<(HashSet<SmProjectId>, HashSet<UserId>)> {
         conn.run(move |conn| {
             conn.transaction::<_, DieselError, _>(|conn| {
                 let mut deleted = HashSet::new();
+                let mut people = HashSet::new();
                 for uuid in projects.iter().map(|project| &project.uuid) {
                     // A write first, see `SmSecret::update`
                     diesel::delete(sm_access_policies::table.filter(sm_access_policies::project_uuid.eq(uuid)))
                         .execute(conn)?;
+                    people.extend(Self::people_with_entries(uuid, conn)?);
+                    diesel::delete(
+                        sm_user_access_policies::table.filter(sm_user_access_policies::project_uuid.eq(uuid)),
+                    )
+                    .execute(conn)?;
+                    diesel::delete(
+                        sm_group_access_policies::table.filter(sm_group_access_policies::project_uuid.eq(uuid)),
+                    )
+                    .execute(conn)?;
                     let secrets: Vec<SmSecretId> = sm_secrets::table
                         .filter(sm_secrets::project_uuid.eq(uuid))
                         .select(sm_secrets::uuid)
@@ -463,11 +797,28 @@ impl SmProject {
                         deleted.insert(uuid.clone());
                     }
                 }
-                Ok(deleted)
+                Ok((deleted, people))
             })
             .map_res("Error deleting projects")
         })
         .await
+    }
+
+    /// Those with an entry of their own or of one of their groups.
+    fn people_with_entries(uuid: &SmProjectId, conn: &mut DbConnInner) -> Result<Vec<UserId>, DieselError> {
+        let members = sm_user_access_policies::table
+            .filter(sm_user_access_policies::project_uuid.eq(uuid))
+            .select(sm_user_access_policies::member_uuid);
+        let groups = sm_group_access_policies::table
+            .filter(sm_group_access_policies::project_uuid.eq(uuid))
+            .select(sm_group_access_policies::group_uuid);
+        let in_groups = groups_users::table
+            .filter(groups_users::groups_uuid.eq_any(groups))
+            .select(groups_users::users_organizations_uuid);
+        users_organizations::table
+            .filter(users_organizations::uuid.eq_any(members).or(users_organizations::uuid.eq_any(in_groups)))
+            .select(users_organizations::user_uuid)
+            .load(conn)
     }
 }
 
@@ -654,6 +1005,10 @@ impl SmSecret {
                     if claimed != 1 {
                         return Ok(Err(SmUpdate::Gone));
                     }
+                    // It could have been connected since the access was checked
+                    if change.unconnected_only && SmSecretLink::is_stored(&checked.uuid, conn)? {
+                        return Ok(Err(SmUpdate::Gone));
+                    }
 
                     let row = sm_secrets::table.filter(sm_secrets::uuid.eq(&checked.uuid));
                     let stored: Self = row.first(conn)?;
@@ -755,8 +1110,13 @@ impl SmSecret {
     }
 
     /// Moves all of them to the trash or, on an error, none. Leaves out those which aren't in the project anymore the
-    /// access was checked for, or are in the trash already. Returns the ones it moved.
-    pub async fn trash(secrets: &[Self], conn: &DbConn) -> ApiResult<HashSet<SmSecretId>> {
+    /// access was checked for, or are in the trash already. Of those in `unconnected_only` also the ones which are
+    /// connected to a vault entry by now. Returns the ones it moved.
+    pub async fn trash(
+        secrets: &[Self],
+        unconnected_only: &HashSet<SmSecretId>,
+        conn: &DbConn,
+    ) -> ApiResult<HashSet<SmSecretId>> {
         let now = Utc::now().naive_utc();
         conn.run(move |conn| {
             conn.transaction::<_, DieselError, _>(|conn| {
@@ -771,6 +1131,13 @@ impl SmSecret {
                     .set(sm_secrets::deleted_at.eq(Some(now)))
                     .execute(conn)?;
                     if count > 0 {
+                        // After the write, so that it can't be connected anymore
+                        if unconnected_only.contains(&secret.uuid) && SmSecretLink::is_stored(&secret.uuid, conn)? {
+                            diesel::update(sm_secrets::table.filter(sm_secrets::uuid.eq(&secret.uuid)))
+                                .set(sm_secrets::deleted_at.eq(None::<NaiveDateTime>))
+                                .execute(conn)?;
+                            continue;
+                        }
                         Self::raise_revision(&secret.uuid, conn)?;
                         trashed.insert(secret.uuid.clone());
                     }
@@ -799,6 +1166,37 @@ impl SmSecret {
                     return Err(DieselError::RollbackTransaction);
                 }
                 for uuid in uuids {
+                    Self::raise_revision(uuid, conn)?;
+                }
+                Ok(())
+            });
+            all_or_nothing(result, "Error restoring secrets")
+        })
+        .await
+    }
+
+    /// [`Self::restore`] for a member. Also changes nothing if one of them is connected to a vault entry, or isn't in
+    /// the project anymore which the access was checked for.
+    pub async fn restore_unconnected(
+        secrets: &HashMap<&SmSecretId, SmProjectId>,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            let result = conn.transaction(|conn| {
+                for (uuid, project_uuid) in secrets {
+                    let restored = diesel::update(
+                        sm_secrets::table
+                            .filter(sm_secrets::uuid.eq(*uuid))
+                            .filter(sm_secrets::org_uuid.eq(org_uuid))
+                            .filter(sm_secrets::project_uuid.eq(project_uuid))
+                            .filter(sm_secrets::deleted_at.is_not_null()),
+                    )
+                    .set(sm_secrets::deleted_at.eq(None::<NaiveDateTime>))
+                    .execute(conn)?;
+                    if restored != 1 || SmSecretLink::is_stored(uuid, conn)? {
+                        return Err(DieselError::RollbackTransaction);
+                    }
                     Self::raise_revision(uuid, conn)?;
                 }
                 Ok(())
@@ -1262,6 +1660,15 @@ pub(super) async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: 
             diesel::delete(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq_any(secret_uuids)))
                 .execute(conn)?;
             diesel::delete(secrets).execute(conn)?;
+            let project_uuids = sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid)).select(sm_projects::uuid);
+            diesel::delete(
+                sm_user_access_policies::table.filter(sm_user_access_policies::project_uuid.eq_any(project_uuids)),
+            )
+            .execute(conn)?;
+            diesel::delete(
+                sm_group_access_policies::table.filter(sm_group_access_policies::project_uuid.eq_any(project_uuids)),
+            )
+            .execute(conn)?;
             diesel::delete(sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid))).execute(conn)?;
             Ok(())
         })
@@ -1278,7 +1685,7 @@ mod tests {
 
     use super::*;
     use crate::db::{
-        models::{Event, EventPosition, EventType, MembershipStatus, MembershipType, Organization, User},
+        models::{Event, EventPosition, EventType, MembershipType, Organization, User},
         test_db,
     };
 
@@ -1609,7 +2016,7 @@ mod tests {
                 let trashed = secret(org_uuid, None, &conn).await;
                 change_value(&active.uuid, "v2", &conn).await;
                 change_value(&trashed.uuid, "v2", &conn).await;
-                assert_eq!(SmSecret::trash(&[trashed], &conn).await.unwrap().len(), 1);
+                assert_eq!(SmSecret::trash(&[trashed], &HashSet::new(), &conn).await.unwrap().len(), 1);
                 let (account, _) = machine(org_uuid, &[(&project, false)], &conn).await;
                 let (token, _) = SmAccessToken::new(account.clone(), "n".into(), "p".into(), "k".into(), None);
                 token.insert(&conn).await.unwrap();
@@ -1703,7 +2110,7 @@ mod tests {
             .concat();
             conn.run(move |c| c.batch_execute(&sql)).await.unwrap();
 
-            assert!(SmSecret::trash(&secrets, &conn).await.is_err());
+            assert!(SmSecret::trash(&secrets, &HashSet::new(), &conn).await.is_err());
             assert!(SmProject::delete(&projects, &conn).await.is_err());
             assert!(SmServiceAccount::delete(&accounts, &conn).await.is_err());
 
@@ -1715,8 +2122,8 @@ mod tests {
             }
 
             // Without the one which fails it works
-            assert_eq!(SmSecret::trash(&secrets[..2], &conn).await.unwrap().len(), 2);
-            assert_eq!(SmProject::delete(&projects[..2], &conn).await.unwrap().len(), 2);
+            assert_eq!(SmSecret::trash(&secrets[..2], &HashSet::new(), &conn).await.unwrap().len(), 2);
+            assert_eq!(SmProject::delete(&projects[..2], &conn).await.unwrap().0.len(), 2);
             assert_eq!(SmServiceAccount::delete(&accounts[..2], &conn).await.unwrap().len(), 2);
         });
     }
@@ -1788,8 +2195,8 @@ mod tests {
             assert!(SmSecret::find_by_uuid(&trashed.uuid, &conn).await.is_some());
 
             let to_trash = std::slice::from_ref(&trashed);
-            assert_eq!(SmSecret::trash(to_trash, &conn).await.unwrap(), trashed_ids);
-            assert_eq!(SmSecret::trash(to_trash, &conn).await.unwrap(), HashSet::new());
+            assert_eq!(SmSecret::trash(to_trash, &HashSet::new(), &conn).await.unwrap(), trashed_ids);
+            assert_eq!(SmSecret::trash(to_trash, &HashSet::new(), &conn).await.unwrap(), HashSet::new());
             assert!(SmSecret::find_by_uuid(&trashed.uuid, &conn).await.is_none());
             for only_project in [None, Some(&project)] {
                 let listed = SmSecretInfo::find_by_org(&own, only_project, &conn).await;
@@ -1813,7 +2220,7 @@ mod tests {
             assert_eq!(SmSecret::find_by_uuid(&trashed.uuid, &conn).await.unwrap().value, "v2");
             assert_eq!(versions(&trashed.uuid, &conn).await, ["v"]);
 
-            assert_eq!(SmSecret::trash(to_trash, &conn).await.unwrap(), trashed_ids);
+            assert_eq!(SmSecret::trash(to_trash, &HashSet::new(), &conn).await.unwrap(), trashed_ids);
             // Neither when it was changed since then, not even in the smallest step
             let revision = SmSecretInfo::find_trashed_by_org(&own, &conn).await[0].updated_at;
             for other in [revision - TimeDelta::microseconds(1), revision + TimeDelta::microseconds(1)] {
@@ -2058,14 +2465,17 @@ mod tests {
             for step in ["trash", "restore", "delete project"] {
                 match step {
                     "trash" => {
-                        assert_eq!(SmSecret::trash(std::slice::from_ref(&loaded), &conn).await.unwrap().len(), 1);
+                        assert_eq!(
+                            SmSecret::trash(std::slice::from_ref(&loaded), &HashSet::new(), &conn).await.unwrap().len(),
+                            1
+                        );
                     }
                     "restore" => {
                         assert!(SmSecret::restore(&HashSet::from([&uuid]), &own, &conn).await.unwrap());
                     }
                     _ => {
                         let projects = [SmProject::find_by_uuid(&project, &conn).await.unwrap()];
-                        assert_eq!(SmProject::delete(&projects, &conn).await.unwrap().len(), 1);
+                        assert_eq!(SmProject::delete(&projects, &conn).await.unwrap().0.len(), 1);
                     }
                 }
                 let raised = revision().await;
@@ -2100,7 +2510,10 @@ mod tests {
             for step in ["move", "unassign", "trash"] {
                 let mut loaded = secret(&own, Some(&granted), &conn).await;
                 if step == "trash" {
-                    assert_eq!(SmSecret::trash(std::slice::from_ref(&loaded), &conn).await.unwrap().len(), 1);
+                    assert_eq!(
+                        SmSecret::trash(std::slice::from_ref(&loaded), &HashSet::new(), &conn).await.unwrap().len(),
+                        1
+                    );
                 } else {
                     let mut by_admin = SmSecret::find_by_uuid(&loaded.uuid, &conn).await.unwrap();
                     let target = (step == "move").then(|| private.clone());
@@ -2110,7 +2523,10 @@ mod tests {
                 let mut by_machine = new_value("machine");
                 by_machine.key = Some("machine".into());
                 assert_eq!(change(&mut loaded, by_machine, &conn).await, SmUpdate::Gone, "{step}");
-                assert_eq!(SmSecret::trash(std::slice::from_ref(&loaded), &conn).await.unwrap(), HashSet::new());
+                assert_eq!(
+                    SmSecret::trash(std::slice::from_ref(&loaded), &HashSet::new(), &conn).await.unwrap(),
+                    HashSet::new()
+                );
                 assert_eq!(versions(&loaded.uuid, &conn).await, NO_VALUES, "{step}");
 
                 if step == "trash" {
@@ -2125,7 +2541,7 @@ mod tests {
             let loaded = secret(&own, None, &conn).await;
             let mut by_admin = SmSecret::find_by_uuid(&loaded.uuid, &conn).await.unwrap();
             assert_eq!(change(&mut by_admin, moved_to(Some(private)), &conn).await, SmUpdate::Done);
-            assert_eq!(SmSecret::trash(&[loaded], &conn).await.unwrap(), HashSet::new());
+            assert_eq!(SmSecret::trash(&[loaded], &HashSet::new(), &conn).await.unwrap(), HashSet::new());
         });
     }
 
@@ -2144,7 +2560,7 @@ mod tests {
             assert_eq!(SmProject::find_by_uuid(&doomed, &conn).await.unwrap().name, "2.new");
             assert_eq!(SmProject::find_by_uuid(&kept, &conn).await.unwrap().name, "2.name");
 
-            assert_eq!(SmProject::delete(&[renamed], &conn).await.unwrap(), HashSet::from([doomed.clone()]));
+            assert_eq!(SmProject::delete(&[renamed], &conn).await.unwrap().0, HashSet::from([doomed.clone()]));
             assert!(SmProject::find_by_uuid(&doomed, &conn).await.is_none());
             assert!(!outdated.rename("2.late".into(), &conn).await.unwrap());
             assert!(SmAccessPolicy::find(&account, &doomed, &conn).await.is_none());

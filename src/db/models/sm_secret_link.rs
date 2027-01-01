@@ -3,7 +3,7 @@
 //! The server can't read either value. It only compares dates, the clients do the rest. What the state of a connection
 //! is, and what a machine account may get from the entry or change in it, is decided in [`SmConnection::status`] only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use diesel::{
@@ -539,6 +539,32 @@ impl SmSecretLink {
         Self::delete(&self.secret_uuid, conn)?;
         diesel::insert_into(sm_secret_links::table).values(self).execute(conn)?;
         Ok(())
+    }
+
+    /// Whether the secret has a connection, also one which doesn't count, see [`SmConnection::status`].
+    pub(super) fn is_stored(secret_uuid: &SmSecretId, conn: &mut DbConnInner) -> Result<bool, DieselError> {
+        select(exists(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq(secret_uuid)))).get_result(conn)
+    }
+
+    /// [`Self::is_stored`] on a connection of its own.
+    pub async fn exists(secret_uuid: &SmSecretId, conn: &DbConn) -> bool {
+        conn.run(move |conn| Self::is_stored(secret_uuid, conn).expect("Error loading the connection of a secret"))
+            .await
+    }
+
+    /// The secrets of the organization for which [`Self::is_stored`].
+    pub async fn secrets_in_org(org_uuid: &OrganizationId, conn: &DbConn) -> HashSet<SmSecretId> {
+        let uuids: Vec<SmSecretId> = conn
+            .run(move |conn| {
+                let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid)).select(sm_secrets::uuid);
+                sm_secret_links::table
+                    .filter(sm_secret_links::secret_uuid.eq_any(secrets))
+                    .select(sm_secret_links::secret_uuid)
+                    .load(conn)
+                    .expect("Error loading the connected secrets")
+            })
+            .await;
+        uuids.into_iter().collect()
     }
 
     /// Returns whether there was one.
@@ -1357,7 +1383,7 @@ mod tests {
                 let other = SmSecret::new(org.clone(), project_uuid, "k".into(), "v".into(), "n".into());
                 assert_eq!(other.insert(Some(request(&entry, field)), &conn).await.unwrap(), SmUpdate::Done);
                 if name.ends_with("trash") {
-                    assert_eq!(SmSecret::trash(&[other], &conn).await.unwrap().len(), 1);
+                    assert_eq!(SmSecret::trash(&[other], &HashSet::new(), &conn).await.unwrap().len(), 1);
                 }
                 assert_eq!(change_both(&setup, "new", entry.updated_at, &conn).await, is_changed, "{name}");
             }
@@ -1596,10 +1622,10 @@ mod tests {
                 };
                 assert_eq!(secret.update(change, SmEditor::default(), &conn).await.unwrap().0, SmUpdate::Done);
                 let ids = std::iter::once(&secret.uuid).collect();
-                SmSecret::trash(std::slice::from_ref(&secret), &conn).await.unwrap();
+                SmSecret::trash(std::slice::from_ref(&secret), &HashSet::new(), &conn).await.unwrap();
                 assert!(SmSecret::restore(&ids, &first.org, &conn).await.unwrap());
                 assert_eq!(state(&secret.uuid, &first.org, &conn).await, Some(SmLinkState::Synced));
-                SmSecret::trash(std::slice::from_ref(&secret), &conn).await.unwrap();
+                SmSecret::trash(std::slice::from_ref(&secret), &HashSet::new(), &conn).await.unwrap();
                 let trash = SmSecretInfo::find_trashed_by_org(&first.org, &conn).await;
                 let trash = trash.iter().map(|secret| (&secret.uuid, secret.updated_at)).collect();
                 assert_eq!(SmSecret::empty_trash(&trash, &first.org, &conn).await.unwrap(), SmUpdate::Done);

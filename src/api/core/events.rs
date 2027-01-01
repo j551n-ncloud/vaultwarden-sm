@@ -13,7 +13,7 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, CustomPermission, Event, EventType, Membership, MembershipId,
             MembershipType, OrganizationId, Send, SendId, SmPrincipal, SmProjectId, SmSecretId, SmServiceAccountId,
-            UserId,
+            SmSubject, UserId,
         },
     },
     error::MapResult,
@@ -440,6 +440,8 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
 pub enum SmEventTarget<'a> {
     Secret(&'a SmSecretId),
     Project(&'a SmProjectId),
+    /// The entry of a member or group for a project
+    ProjectAccess(&'a SmProjectId, &'a SmSubject),
     ServiceAccount(&'a SmServiceAccountId),
     /// A vault entry which was changed together with the secret it is connected to
     VaultEntry(&'a CipherId, &'a SmSecretId),
@@ -473,6 +475,13 @@ pub async fn try_log_sm_event(
     match target {
         SmEventTarget::Secret(id) => event.secret_uuid = Some(id.clone()),
         SmEventTarget::Project(id) => event.project_uuid = Some(id.clone()),
+        SmEventTarget::ProjectAccess(id, subject) => {
+            event.project_uuid = Some(id.clone());
+            match subject {
+                SmSubject::Member(uuid) => event.org_user_uuid = Some(uuid.clone()),
+                SmSubject::Group(uuid) => event.group_uuid = Some(uuid.clone()),
+            }
+        }
         SmEventTarget::ServiceAccount(id) => event.service_account_uuid = Some(id.clone()),
         SmEventTarget::VaultEntry(cipher_id, id) => {
             event.cipher_uuid = Some(cipher_id.clone());

@@ -47,9 +47,12 @@ pub use self::organization::{
 };
 pub use self::secrets_manager::{
     SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmGrantedAccess, SmLinkChange, SmPrincipal, SmProject,
-    SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId, SmSecretInfo, SmSecretVersion,
-    SmSecretVersionId, SmServiceAccount, SmServiceAccountId, SmUpdate, sm_is_supported, sm_unsupported_error,
+    SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId, SmSecretInfo, SmSecretVersion,
+    SmSecretVersionId, SmServiceAccount, SmServiceAccountId, SmSubject, SmUpdate, sm_groups_enabled, sm_is_supported,
+    sm_unsupported_error,
 };
+#[cfg(test)]
+pub use self::secrets_manager::{SmEditor, test_flag as secrets_manager_test_flag};
 pub use self::send::{Send, SendAuthType, SendFileId, SendId, SendOTP, SendType};
 pub use self::sm_secret_link::{SmConnection, SmLinkField, SmLinkRequest, SmLinkStatus, SmSecretLink, SmVaultPassword};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
