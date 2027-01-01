@@ -50,7 +50,7 @@ pub use self::secrets_manager::{
     SmListed, SmListing, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret,
     SmSecretChange, SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView,
     SmServiceAccount, SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmWritten, save_sm_event,
-    sm_groups_enabled, sm_is_supported, sm_unsupported_error,
+    sm_groups_enabled, sm_is_supported, sm_repair_at_start, sm_unsupported_error,
 };
 #[cfg(test)]
 pub use self::secrets_manager::{SmEditor, test_flag as secrets_manager_test_flag};

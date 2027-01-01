@@ -259,6 +259,8 @@ impl Event {
     pub fn without_secrets_manager(mut self) -> Self {
         self.secret_uuid = None;
         self.project_uuid = None;
+        // Of the machine account which changed that entry
+        self.service_account_uuid = None;
         self
     }
 

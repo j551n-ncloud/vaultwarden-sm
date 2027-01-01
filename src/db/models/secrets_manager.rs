@@ -30,9 +30,9 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         schema::{
-            event, groups, groups_users, sm_access_policies, sm_access_tokens, sm_group_access_policies,
-            sm_organizations, sm_projects, sm_secret_links, sm_secret_versions, sm_secrets, sm_service_accounts,
-            sm_user_access_policies, users, users_organizations,
+            ciphers, event, groups, groups_users, organizations, sm_access_policies, sm_access_tokens,
+            sm_group_access_policies, sm_organizations, sm_personal_links, sm_projects, sm_secret_links,
+            sm_secret_versions, sm_secrets, sm_service_accounts, sm_user_access_policies, users, users_organizations,
         },
     },
     error::{Error, MapResult},
@@ -132,7 +132,10 @@ fn is_on_in(org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bo
     if !has_tables(conn) {
         return Ok(false);
     }
-    select(exists(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))).get_result(conn)
+    let row = sm_organizations::table
+        .inner_join(organizations::table.on(organizations::uuid.eq(sm_organizations::org_uuid)))
+        .filter(sm_organizations::org_uuid.eq(org_uuid));
+    select(exists(row.select(sm_organizations::org_uuid))).get_result(conn)
 }
 
 fn confirmed_admin(
@@ -162,7 +165,12 @@ impl SmSwitch {
         conn.run(move |conn| {
             has_tables(conn)
                 && or_log(
-                    select(exists(sm_organizations::table.select(sm_organizations::org_uuid))).get_result(conn),
+                    select(exists(
+                        sm_organizations::table
+                            .inner_join(organizations::table.on(organizations::uuid.eq(sm_organizations::org_uuid)))
+                            .select(sm_organizations::org_uuid),
+                    ))
+                    .get_result(conn),
                     "Checking whether it is on",
                 )
         })
@@ -780,14 +788,6 @@ impl<'a> SmActor<'a> {
             Self::Unchecked => Ok(SmAccess::FULL),
         }
     }
-
-    fn access_to_secret(self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<SmAccess> {
-        match self {
-            Self::Of(principal) => principal.access_to_secret_in(secret, conn),
-            #[cfg(test)]
-            Self::Unchecked => Ok(SmAccess::FULL),
-        }
-    }
 }
 
 /// What the actor of a bulk write may write in one organization, see [`SmActor::rights_in`].
@@ -800,21 +800,38 @@ enum SmRights<'a> {
 }
 
 impl SmRights<'_> {
-    /// The decision of [`SmPrincipal::access_to_secret`].
-    fn may_write(&self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<bool> {
+    /// An Owner or Admin.
+    fn is_admin(&self) -> bool {
+        matches!(self, Self::Everything)
+    }
+
+    /// The decision of [`SmPrincipal::access_to`].
+    fn access_to(
+        &self,
+        org_uuid: &OrganizationId,
+        project_uuid: Option<&SmProjectId>,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<SmAccess> {
         Ok(match self {
-            Self::Everything => true,
-            Self::Member(levels) => {
-                let level = secret.project_uuid.as_ref().and_then(|project| levels.get(project));
-                match level {
-                    Some(true) => {
-                        SmAccess::level(true).for_secret(true, SmSecretLink::is_stored(&secret.uuid, conn)?).write
-                    }
-                    _ => false,
-                }
-            }
-            Self::Machine(principal) => principal.access_to_secret_in(secret, conn)?.write,
+            Self::Everything => SmAccess::FULL,
+            Self::Member(levels) => project_uuid
+                .and_then(|project| levels.get(project))
+                .map_or(SmAccess::NONE, |can_write| SmAccess::level(*can_write)),
+            Self::Machine(principal) => principal.access_to_in(org_uuid, project_uuid, conn)?,
         })
+    }
+
+    /// The decision of [`SmPrincipal::access_to_secret`].
+    fn access_to_secret(&self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<SmAccess> {
+        let access = self.access_to(&secret.org_uuid, secret.project_uuid.as_ref(), conn)?;
+        if !access.write || !matches!(self, Self::Member(_)) {
+            return Ok(access);
+        }
+        Ok(access.for_secret(true, SmSecretLink::is_stored(&secret.uuid, conn)?))
+    }
+
+    fn may_write(&self, secret: &SmSecret, conn: &mut DbConnInner) -> QueryResult<bool> {
+        Ok(self.access_to_secret(secret, conn)?.write)
     }
 
     /// Whether anything at all may be restored: by an Admin, or a member who can write a project.
@@ -1137,6 +1154,120 @@ impl SmProjectAccess {
     }
 }
 
+/// Removes the rows of ours whose member, group or organization is gone. No foreign key does that, and the official
+/// server knows nothing of them.
+fn sweep(conn: &mut DbConnInner) {
+    let members = || users_organizations::table.select(users_organizations::uuid);
+    let removed = |result: QueryResult<usize>, what: &str| match result {
+        Ok(0) => {}
+        Ok(count) => info!("Secrets Manager: {what}: {count} rows"),
+        Err(e) => error!("Secrets Manager: {what} failed: {e}"),
+    };
+    removed(
+        diesel::delete(sm_user_access_policies::table.filter(sm_user_access_policies::member_uuid.ne_all(members())))
+            .execute(conn),
+        "Removing the entries of members who are gone",
+    );
+    removed(
+        diesel::delete(
+            sm_group_access_policies::table
+                .filter(sm_group_access_policies::group_uuid.ne_all(groups::table.select(groups::uuid))),
+        )
+        .execute(conn),
+        "Removing the entries of groups which are gone",
+    );
+
+    let orgs = || organizations::table.select(organizations::uuid);
+    // Each table on its own, so that one which fails doesn't keep the others
+    let mut gone = HashSet::new();
+    for found in [
+        sm_organizations::table
+            .select(sm_organizations::org_uuid)
+            .filter(sm_organizations::org_uuid.ne_all(orgs()))
+            .load::<OrganizationId>(conn),
+        sm_projects::table.select(sm_projects::org_uuid).filter(sm_projects::org_uuid.ne_all(orgs())).load(conn),
+        sm_secrets::table.select(sm_secrets::org_uuid).filter(sm_secrets::org_uuid.ne_all(orgs())).load(conn),
+        sm_service_accounts::table
+            .select(sm_service_accounts::org_uuid)
+            .filter(sm_service_accounts::org_uuid.ne_all(orgs()))
+            .load(conn),
+    ] {
+        gone.extend(or_log(found, "Looking for organizations which are gone"));
+    }
+    for org_uuid in gone {
+        info!("Secrets Manager: removing the data of the organization {org_uuid}, which is gone");
+        delete_organization_data(&org_uuid, conn);
+    }
+
+    // A connection to a personal entry goes with its membership, as when our server removes a member
+    let personal = ciphers::table.filter(ciphers::organization_uuid.is_null()).select(ciphers::uuid);
+    removed(
+        diesel::delete(
+            sm_secret_links::table
+                .filter(sm_secret_links::owner_member_uuid.is_not_null())
+                .filter(sm_secret_links::owner_member_uuid.assume_not_null().ne_all(members()))
+                .filter(sm_secret_links::cipher_uuid.eq_any(personal)),
+        )
+        .execute(conn),
+        "Removing the connections of members who are gone",
+    );
+    removed(
+        diesel::delete(
+            sm_secret_links::table.filter(sm_secret_links::cipher_uuid.ne_all(ciphers::table.select(ciphers::uuid))),
+        )
+        .execute(conn),
+        "Removing the connections to entries which are gone",
+    );
+    // Of an entry which was shared the connection stays, but without a name of somebody who is gone
+    removed(
+        diesel::update(
+            sm_secret_links::table
+                .filter(sm_secret_links::owner_member_uuid.is_not_null())
+                .filter(sm_secret_links::owner_member_uuid.assume_not_null().ne_all(members())),
+        )
+        .set(sm_secret_links::owner_member_uuid.eq(None::<MembershipId>))
+        .execute(conn),
+        "Forgetting owners who are gone",
+    );
+    removed(
+        diesel::delete(sm_personal_links::table.filter(
+            sm_personal_links::secret_uuid.ne_all(sm_secret_links::table.select(sm_secret_links::secret_uuid)),
+        ))
+        .execute(conn),
+        "Removing records without a connection",
+    );
+    // Such a record stays, as one for a connection which never counts
+    removed(
+        diesel::update(
+            sm_personal_links::table
+                .filter(sm_personal_links::member_uuid.is_not_null())
+                .filter(sm_personal_links::member_uuid.assume_not_null().ne_all(members())),
+        )
+        .set(sm_personal_links::member_uuid.eq(None::<MembershipId>))
+        .execute(conn),
+        "Marking connections of members who are gone",
+    );
+}
+
+/// At each start of the server, for what happened while another image ran on this database: the official one, or the
+/// released one of this fork. Never fatal.
+pub async fn sm_repair_at_start(conn: &DbConn) {
+    conn.run(move |conn| {
+        if !has_tables(conn) {
+            return;
+        }
+        sweep(conn);
+        or_log(
+            conn.transaction(|conn| {
+                lock_for_writing(conn)?;
+                SmSecretLink::repair(conn)
+            }),
+            "Repairing the connections to personal entries",
+        );
+    })
+    .await;
+}
+
 /// For a membership which is deleted. Explicit, since not every connection enforces the foreign keys.
 pub(super) fn delete_entries_of_member(member_uuid: &MembershipId, conn: &mut DbConnInner) {
     if has_tables(conn) {
@@ -1428,10 +1559,16 @@ impl SmListing {
         listed: SmListed<'_>,
         conn: &mut DbConnInner,
     ) -> QueryResult<Self> {
-        if !principal.belongs_to_in(org_uuid, conn)? {
+        let rights = SmActor::Of(principal).rights_in(org_uuid, conn)?;
+        let belongs = match &rights {
+            SmRights::Everything => true,
+            SmRights::Member(levels) => !levels.is_empty(),
+            SmRights::Machine(_) => principal.belongs_to_in(org_uuid, conn)?,
+        };
+        if !belongs {
             return Ok(Self::default());
         }
-        let is_member = matches!(principal, SmPrincipal::User(_)) && !principal.is_admin_in(org_uuid, conn)?;
+        let is_member = matches!(principal, SmPrincipal::User(_)) && !rights.is_admin();
         let mut member_connected = is_member.then(|| SmSecretLink::secrets_in_org(org_uuid, conn)).transpose()?;
         let all = match listed {
             SmListed::All => SmSecretInfo::find_by_org_in(org_uuid, None, conn)?,
@@ -1444,7 +1581,7 @@ impl SmListing {
             let access = if let Some(access) = access_by_project.get(&secret.project_uuid) {
                 *access
             } else {
-                let access = principal.access_to_in(org_uuid, secret.project_uuid.as_ref(), conn)?;
+                let access = rights.access_to(org_uuid, secret.project_uuid.as_ref(), conn)?;
                 access_by_project.insert(secret.project_uuid.clone(), access);
                 access
             };
@@ -1546,7 +1683,8 @@ impl SmSecretRead {
                 let Some(secret) = secret else {
                     return Ok(None);
                 };
-                let access = principal.access_to_secret_in(&secret, conn)?;
+                let rights = SmActor::Of(principal).rights_in(&secret.org_uuid, conn)?;
+                let access = rights.access_to_secret(&secret, conn)?;
                 if !access.read {
                     return Ok(None);
                 }
@@ -1561,7 +1699,7 @@ impl SmSecretRead {
                 Ok(Some(Self {
                     access,
                     view: SmSecretView::load_in(principal, &secret, conn)?,
-                    is_admin: principal.is_admin_in(&secret.org_uuid, conn)?,
+                    is_admin: rights.is_admin(),
                     versions,
                     secret,
                 }))
@@ -1660,7 +1798,7 @@ impl SmSecret {
                 diesel::insert_into(sm_secrets::table).values(self).execute(conn)?;
                 if let Some(link) = link {
                     match SmSecretLink::new(&self.uuid, &self.org_uuid, link, conn)? {
-                        Ok(link) => link.store(conn)?,
+                        Ok(link) => link.connect(conn)?,
                         Err(refused) => {
                             result = refused;
                             return Err(DieselError::RollbackTransaction);
@@ -1761,8 +1899,9 @@ impl SmSecret {
                     let row = sm_secrets::table.filter(sm_secrets::uuid.eq(&checked.uuid));
                     let stored: Self = row.first(conn)?;
                     // Access can be gone by now, or the secret connected, which makes it read only for a member
-                    if !actor.access_to_secret(&stored, conn)?.write
-                        || (!matches!(change.link, SmLinkChange::Keep) && !actor.is_admin(&stored.org_uuid, conn)?)
+                    let rights = actor.rights_in(&stored.org_uuid, conn)?;
+                    if !rights.may_write(&stored, conn)?
+                        || (!matches!(change.link, SmLinkChange::Keep) && !rights.is_admin())
                     {
                         return Ok(Err(SmUpdate::Gone));
                     }
@@ -1771,7 +1910,7 @@ impl SmSecret {
                             Some(target) => !project_exists(target, &stored.org_uuid, conn)?,
                             None => false,
                         };
-                        if is_gone || !actor.access_to(&stored.org_uuid, target.as_ref(), conn)?.write {
+                        if is_gone || !rights.access_to(&stored.org_uuid, target.as_ref(), conn)?.write {
                             return Ok(Err(SmUpdate::Gone));
                         }
                     }
@@ -1832,9 +1971,9 @@ impl SmSecret {
                     let mut changed_entry = None;
                     if let Some(link) = new_link {
                         is_link_changed = !connection.is_some_and(|c| c.is_to_same_value(&link));
-                        link.store(conn)?;
+                        link.connect(conn)?;
                     } else if disconnect {
-                        is_link_changed = SmSecretLink::delete(&secret.uuid, conn)?;
+                        is_link_changed = SmSecretLink::disconnect(&secret.uuid, conn)?;
                     } else if let Some(connection) = connection
                         && secret.value != stored.value
                     {
@@ -1999,6 +2138,8 @@ impl SmSecret {
                 diesel::delete(sm_secret_versions::table.filter(sm_secret_versions::secret_uuid.eq_any(uuids())))
                     .execute(conn)?;
                 diesel::delete(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq_any(uuids())))
+                    .execute(conn)?;
+                diesel::delete(sm_personal_links::table.filter(sm_personal_links::secret_uuid.eq_any(uuids())))
                     .execute(conn)?;
                 let in_trash = || {
                     sm_secrets::table
@@ -2484,56 +2625,60 @@ pub(super) fn has_tables(conn: &DbConnInner) -> bool {
 /// doesn't keep the rows of the others.
 pub(super) async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: &DbConn) {
     conn.run(move |conn| {
-        if !has_tables(conn) {
-            return;
+        if has_tables(conn) {
+            delete_organization_data(org_uuid, conn);
         }
-        let accounts = sm_service_accounts::table.filter(sm_service_accounts::org_uuid.eq(org_uuid));
-        let account_uuids = accounts.select(sm_service_accounts::uuid);
-        let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid));
-        let secret_uuids = secrets.select(sm_secrets::uuid);
-        let project_uuids = sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid)).select(sm_projects::uuid);
-        let remove = |result: QueryResult<usize>| {
-            or_log(result, "Removing the data of an organization");
-        };
-        // First, so that nothing new is written for it from here on
-        remove(diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid))).execute(conn));
-        remove(
-            diesel::delete(
-                sm_access_tokens::table.filter(sm_access_tokens::service_account_uuid.eq_any(account_uuids)),
-            )
-            .execute(conn),
-        );
-        remove(
-            diesel::delete(
-                sm_access_policies::table.filter(sm_access_policies::service_account_uuid.eq_any(account_uuids)),
-            )
-            .execute(conn),
-        );
-        remove(diesel::delete(accounts).execute(conn));
-        remove(
-            diesel::delete(sm_secret_versions::table.filter(sm_secret_versions::secret_uuid.eq_any(secret_uuids)))
-                .execute(conn),
-        );
-        remove(
-            diesel::delete(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq_any(secret_uuids)))
-                .execute(conn),
-        );
-        remove(diesel::delete(secrets).execute(conn));
-        remove(
-            diesel::delete(
-                sm_user_access_policies::table.filter(sm_user_access_policies::project_uuid.eq_any(project_uuids)),
-            )
-            .execute(conn),
-        );
-        remove(
-            diesel::delete(
-                sm_group_access_policies::table.filter(sm_group_access_policies::project_uuid.eq_any(project_uuids)),
-            )
-            .execute(conn),
-        );
-        remove(diesel::delete(sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid))).execute(conn));
     })
     .await;
+}
+
+fn delete_organization_data(org_uuid: &OrganizationId, conn: &mut DbConnInner) {
+    let accounts = sm_service_accounts::table.filter(sm_service_accounts::org_uuid.eq(org_uuid));
+    let account_uuids = accounts.select(sm_service_accounts::uuid);
+    let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid));
+    let secret_uuids = secrets.select(sm_secrets::uuid);
+    let project_uuids = sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid)).select(sm_projects::uuid);
+    let remove = |result: QueryResult<usize>| {
+        or_log(result, "Removing the data of an organization");
+    };
+    // First, so that nothing new is written for it from here on
+    remove(diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid))).execute(conn));
+    remove(
+        diesel::delete(sm_access_tokens::table.filter(sm_access_tokens::service_account_uuid.eq_any(account_uuids)))
+            .execute(conn),
+    );
+    remove(
+        diesel::delete(
+            sm_access_policies::table.filter(sm_access_policies::service_account_uuid.eq_any(account_uuids)),
+        )
+        .execute(conn),
+    );
+    remove(diesel::delete(accounts).execute(conn));
+    remove(
+        diesel::delete(sm_secret_versions::table.filter(sm_secret_versions::secret_uuid.eq_any(secret_uuids)))
+            .execute(conn),
+    );
+    remove(
+        diesel::delete(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq_any(secret_uuids))).execute(conn),
+    );
+    remove(
+        diesel::delete(sm_personal_links::table.filter(sm_personal_links::secret_uuid.eq_any(secret_uuids)))
+            .execute(conn),
+    );
+    remove(diesel::delete(secrets).execute(conn));
+    remove(
+        diesel::delete(
+            sm_user_access_policies::table.filter(sm_user_access_policies::project_uuid.eq_any(project_uuids)),
+        )
+        .execute(conn),
+    );
+    remove(
+        diesel::delete(
+            sm_group_access_policies::table.filter(sm_group_access_policies::project_uuid.eq_any(project_uuids)),
+        )
+        .execute(conn),
+    );
+    remove(diesel::delete(sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid))).execute(conn));
 }
 
 #[cfg(all(test, sqlite))]
@@ -2684,6 +2829,90 @@ mod tests {
         ))
         .unwrap();
         assert!(diesel::sql_query("SELECT org_uuid FROM sm_organizations").load::<Row>(&mut conn).is_err());
+    }
+
+    /// No official delete runs through our new tables, and the start removes what such a delete left behind.
+    #[test]
+    fn the_start_removes_what_no_foreign_key_removes() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let (kept, gone) = (org("kept", &conn).await, org("gone", &conn).await);
+            for org_uuid in [&kept, &gone] {
+                let project = project(org_uuid, &conn).await;
+                secret(org_uuid, Some(&project), &conn).await;
+                machine(org_uuid, &[(&project, false)], &conn).await;
+                let uuid = org_uuid.clone();
+                conn.run(move |c| {
+                    c.batch_execute(&format!(
+                        "PRAGMA foreign_keys = OFF;
+                        INSERT INTO sm_user_access_policies VALUES ('gone-{uuid}', '{}', 1);
+                        INSERT INTO sm_group_access_policies VALUES ('gone-{uuid}', '{}', 1);",
+                        project.0, project.0
+                    ))
+                    .unwrap();
+                })
+                .await;
+            }
+            let rows = async |table: &str| {
+                let query = format!("(SELECT COUNT(*) FROM {table})");
+                conn.run(move |c| {
+                    select(diesel::dsl::sql::<diesel::sql_types::BigInt>(&query)).get_result::<i64>(c).unwrap()
+                })
+                .await
+            };
+            // The official image deletes an organization: none of our new tables is part of that
+            let uuid = gone.clone();
+            conn.run(move |c| {
+                c.batch_execute("PRAGMA foreign_keys = OFF").unwrap();
+                diesel::delete(organizations::table.filter(organizations::uuid.eq(uuid))).execute(c).unwrap();
+            })
+            .await;
+            assert!(!SmSwitch::is_on(&gone, &conn).await);
+            assert_eq!(rows("sm_organizations").await, 2);
+
+            sm_repair_at_start(&conn).await;
+            for table in ["sm_organizations", "sm_projects", "sm_secrets", "sm_service_accounts"] {
+                assert_eq!(rows(table).await, 1, "{table}");
+            }
+            for table in ["sm_user_access_policies", "sm_group_access_policies"] {
+                assert_eq!(rows(table).await, 0, "{table}");
+            }
+            assert!(SmSwitch::is_on(&kept, &conn).await);
+        });
+    }
+
+    #[test]
+    fn only_the_released_tables_refer_to_official_ones() {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            reference: String,
+        }
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let references: Vec<Row> = conn
+                .run(|c| {
+                    diesel::sql_query(
+                        "SELECT m.name || '.' || f.\"from\" AS reference
+                        FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
+                        WHERE m.type = 'table' AND m.name LIKE 'sm\\_%' ESCAPE '\\' AND f.\"table\" NOT LIKE 'sm\\_%' ESCAPE '\\'
+                        ORDER BY 1",
+                    )
+                    .load(c)
+                    .unwrap()
+                })
+                .await;
+            let references: Vec<&str> = references.iter().map(|row| row.reference.as_str()).collect();
+            assert_eq!(
+                references,
+                [
+                    "sm_projects.org_uuid",
+                    "sm_secret_links.cipher_uuid",
+                    "sm_secrets.org_uuid",
+                    "sm_service_accounts.org_uuid"
+                ]
+            );
+        });
     }
 
     #[test]

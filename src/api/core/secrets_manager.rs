@@ -977,9 +977,12 @@ async fn get_secret_versions(secret_id: SmSecretId, headers: SmHeaders, conn: Db
         .iter()
         .map(|version| {
             let mut json = version.to_json();
-            // Only Owners and Admins get to know that, not members or machine accounts
+            // Only Owners and Admins get to know that and who made the change, not members or machine accounts
             if read.is_admin {
                 json["fromVault"] = Value::Bool(version.from_vault);
+            } else {
+                json["editorServiceAccountId"] = Value::Null;
+                json["editorOrganizationUserId"] = Value::Null;
             }
             json
         })
@@ -2969,7 +2972,8 @@ mod tests {
                 assert_eq!(now.project_uuid.as_ref(), Some(&second.uuid));
                 let versions = get_secret_versions(id.clone(), sm(&member, &conn).await, db.conn()).await.unwrap().0;
                 assert!(versions["data"][0].get("fromVault").is_none());
-                assert_eq!(versions["data"][0]["editorOrganizationUserId"], json!(member.uuid));
+                // Only Owners and Admins get to know who made a change
+                assert_eq!(versions["data"][0]["editorOrganizationUserId"], Value::Null);
                 let version = data(json!({"versionId": versions["data"][0]["id"]}));
                 restore_secret_version(id.clone(), version, sm(&member, &conn).await, db.conn(), nt()).await.unwrap();
                 assert_eq!(SmSecret::find_by_uuid(&id, &conn).await.unwrap().value, encrypted("v"));
@@ -4587,18 +4591,14 @@ mod tests {
                     &conn,
                 )
                 .await;
-                // The foreign key takes the entry along with the membership, so this is the database itself failing
+                // No foreign key makes our rows a part of the official delete, so only our own removal fails
                 execute("PRAGMA foreign_keys = ON", &conn).await;
-                let member = Membership::find_by_uuid(&stuck.uuid, &conn).await.unwrap();
-                assert!(member.delete(&conn).await.is_err());
-                assert!(Membership::find_by_uuid(&stuck.uuid, &conn).await.is_some());
-                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 2);
-                // Only our own removal fails
-                execute("PRAGMA foreign_keys = OFF", &conn).await;
-                Membership::find_by_uuid(&removed.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
-                assert!(Membership::find_by_uuid(&removed.uuid, &conn).await.is_none());
+                for member in [&stuck, &removed] {
+                    Membership::find_by_uuid(&member.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                    assert!(Membership::find_by_uuid(&member.uuid, &conn).await.is_none());
+                }
                 // What is left counts for nobody
-                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 1);
+                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 0);
             });
         }
 
@@ -4755,6 +4755,101 @@ mod tests {
                 // Twice the same says the same
                 empty(json!([current, current])).await.unwrap();
                 assert!(SmSecretInfo::find_trashed_by_org(&org, &conn).await.is_empty());
+            });
+        }
+
+        /// A member can't tell what doesn't exist from what they may not see or change, and who changed a value of a
+        /// secret they see is not for them.
+        #[test]
+        fn every_404_says_the_same_and_versions_name_no_editor_to_members() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let rocket = rocket_with_notify();
+                let nt = rocket::State::get(&rocket).unwrap();
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let (read, hidden) = (project(&org, &conn).await, project(&org, &conn).await);
+                give(&read, &[(of(&member), false)], &conn).await;
+                let mut seen = secret(&read, &conn).await;
+                let unseen = secret(&hidden, &conn).await;
+                let change = SmSecretChange {
+                    value: Some(encrypted("newest")),
+                    ..SmSecretChange::default()
+                };
+                let editor = SmEditor {
+                    service_account_uuid: Some("account".to_owned().into()),
+                    member_uuid: Some(admin.uuid.clone()),
+                };
+                let updated = seen.update(SmActor::Unchecked, change, editor, &conn).await.unwrap();
+                assert_eq!(updated.0, SmUpdate::Done);
+
+                let missing_project = SmProjectId::from(crate::util::get_uuid());
+                let missing_secret = SmSecretId::from(crate::util::get_uuid());
+                let said = |result: JsonResult| {
+                    result.map_or_else(|e| (e.get_code(), e.to_string()), |_| (200, String::new()))
+                };
+                let value = || body(json!({"value": encrypted("x")}));
+                let mut answers = Vec::new();
+                for project_id in [&missing_project, &hidden.uuid] {
+                    let of_project = get_project_secrets(project_id.clone(), sm(&member, &conn).await, db.conn()).await;
+                    answers.push(said(of_project));
+                }
+                for secret_id in [&missing_secret, &unseen.uuid] {
+                    let one = get_secret(secret_id.clone(), sm(&member, &conn).await, db.conn()).await;
+                    answers.push(said(one));
+                    let of_versions = get_secret_versions(secret_id.clone(), sm(&member, &conn).await, db.conn()).await;
+                    answers.push(said(of_versions));
+                }
+                // Also what they may read, but not change
+                for secret_id in [&missing_secret, &unseen.uuid, &seen.uuid] {
+                    let put = put_secret(secret_id.clone(), value(), sm(&member, &conn).await, db.conn(), nt).await;
+                    answers.push(said(put));
+                }
+                assert_eq!(answers[0].0, 404);
+                assert!(answers[0].1.contains("\"message\":\"Resource not found.\""), "{}", answers[0].1);
+                for answer in &answers {
+                    assert_eq!(answer, &answers[0]);
+                }
+
+                for (who, is_admin) in [(&member, false), (&admin, true)] {
+                    let versions = get_secret_versions(seen.uuid.clone(), sm(who, &conn).await, db.conn()).await;
+                    let version = versions.unwrap().0["data"][0].clone();
+                    for name in ["editorServiceAccountId", "editorOrganizationUserId"] {
+                        assert_eq!(version[name].is_null(), !is_admin, "{name} {is_admin}");
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn a_list_and_a_move_load_the_levels_of_the_person_once() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let mut projects = Vec::new();
+                let mut secrets = Vec::new();
+                for _ in 0..3 {
+                    let project = project(&org, &conn).await;
+                    give(&project, &[(of(&member), true)], &conn).await;
+                    secrets.push(secret(&project, &conn).await);
+                    projects.push(project);
+                }
+                let loaded = || sm_test_flag::LEVELS_LOADED.replace(0);
+                let reader = principal(&member);
+                loaded();
+                let listing = SmListing::load(&reader, &org, SmListed::All, &conn).await.unwrap();
+                assert_eq!((listing.secrets.len(), loaded()), (3, 1));
+                let read = SmSecretRead::load(&reader, &secrets[0].uuid, true, &conn).await.unwrap();
+                assert_eq!((read.is_some(), loaded()), (true, 1));
+                let change = SmSecretChange {
+                    project: SmProjectChange::MoveTo(Some(projects[1].uuid.clone())),
+                    ..SmSecretChange::default()
+                };
+                let editor = SmEditor::default();
+                let moved = secrets[0].update_with_view(&reader, change, editor, &conn).await.unwrap();
+                assert_eq!((moved.is_ok(), loaded()), (true, 1));
             });
         }
 

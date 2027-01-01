@@ -620,6 +620,7 @@ mod tests {
                 event.org_user_uuid = Some(custom.uuid.clone());
                 event.secret_uuid = Some(SmSecretId::from("secret".to_owned()));
                 event.cipher_uuid = cipher_uuid;
+                event.service_account_uuid = Some(SmServiceAccountId::from("account".to_owned()));
                 event.save(&conn).await.unwrap();
                 types.push(event_type as i32);
             }
@@ -663,7 +664,9 @@ mod tests {
                     };
                     expected.sort_unstable();
                     assert_eq!(listed, expected, "{is_admin}");
-                    assert!(events.iter().all(|e| e["secretId"].is_null() != is_admin), "{is_admin}");
+                    for name in ["secretId", "serviceAccountId"] {
+                        assert!(events.iter().all(|e| e[name].is_null() != is_admin), "{is_admin} {name}");
+                    }
                 }
             }
         });

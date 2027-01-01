@@ -1,13 +1,14 @@
 -- What members and groups may do with the secrets of a project. Only new tables, so the official server still works.
+-- None of them refers to a table of the official project, so that nothing of ours is part of its deletes.
 CREATE TABLE sm_user_access_policies (
-    member_uuid  TEXT    NOT NULL REFERENCES users_organizations (uuid) ON DELETE CASCADE,
+    member_uuid  TEXT    NOT NULL,
     project_uuid TEXT    NOT NULL REFERENCES sm_projects (uuid) ON DELETE CASCADE,
     can_write    BOOLEAN NOT NULL,
     PRIMARY KEY (member_uuid, project_uuid)
 );
 
 CREATE TABLE sm_group_access_policies (
-    group_uuid   TEXT    NOT NULL REFERENCES groups (uuid) ON DELETE CASCADE,
+    group_uuid   TEXT    NOT NULL,
     project_uuid TEXT    NOT NULL REFERENCES sm_projects (uuid) ON DELETE CASCADE,
     can_write    BOOLEAN NOT NULL,
     PRIMARY KEY (group_uuid, project_uuid)
@@ -30,9 +31,22 @@ UPDATE sm_secret_links SET owner_member_uuid = (
         AND users_organizations.user_uuid = ciphers.user_uuid
 );
 
+-- The membership which each connection to a personal entry was made for, NULL if it never counts. The released image of
+-- this fork rewrites connections without `owner_member_uuid` and does not know this table, so it can be restored.
+CREATE TABLE sm_personal_links (
+    secret_uuid TEXT NOT NULL PRIMARY KEY REFERENCES sm_secrets (uuid) ON DELETE CASCADE,
+    cipher_uuid TEXT NOT NULL,
+    member_uuid TEXT
+);
+
+INSERT INTO sm_personal_links (secret_uuid, cipher_uuid, member_uuid)
+SELECT sm_secret_links.secret_uuid, sm_secret_links.cipher_uuid, sm_secret_links.owner_member_uuid
+FROM sm_secret_links, ciphers
+WHERE ciphers.uuid = sm_secret_links.cipher_uuid AND ciphers.organization_uuid IS NULL;
+
 -- The Secrets Manager is on for an organization with a row here, and off without one
 CREATE TABLE sm_organizations (
-    org_uuid   TEXT     NOT NULL PRIMARY KEY REFERENCES organizations (uuid) ON DELETE CASCADE,
+    org_uuid   TEXT     NOT NULL PRIMARY KEY,
     enabled_at DATETIME NOT NULL
 );
 

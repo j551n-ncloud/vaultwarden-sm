@@ -88,6 +88,11 @@ async fn main() -> Result<(), Error> {
     create_dir(&CONFIG.tmp_folder(), "tmp folder");
 
     let pool = create_db_pool().await;
+    // Before anybody is served
+    match pool.get().await {
+        Ok(conn) => db::models::sm_repair_at_start(&conn).await,
+        Err(e) => error!("Secrets Manager: no database connection for the repair at start: {e}"),
+    }
     schedule_jobs(pool.clone());
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
     db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();

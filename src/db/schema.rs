@@ -469,6 +469,14 @@ table! {
 }
 
 table! {
+    sm_personal_links (secret_uuid) {
+        secret_uuid -> Text,
+        cipher_uuid -> Text,
+        member_uuid -> Nullable<Text>,
+    }
+}
+
+table! {
     sm_secret_versions (uuid) {
         uuid -> Text,
         secret_uuid -> Text,
@@ -595,6 +603,7 @@ allow_tables_to_appear_in_same_query!(
     sm_projects,
     sm_secrets,
     sm_secret_links,
+    sm_personal_links,
     sm_secret_versions,
     sm_service_accounts,
     sm_access_policies,
