@@ -609,7 +609,7 @@ impl Cipher {
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         Attachment::delete_all_by_cipher(&self.uuid, conn).await?;
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
-        SmSecretLink::delete_all_by_cipher(&self.uuid, conn).await?;
+        SmSecretLink::delete_all_by_cipher(&self.uuid, conn).await;
 
         conn.run(move |conn| {
             diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))

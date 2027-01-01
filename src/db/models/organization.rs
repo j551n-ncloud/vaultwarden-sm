@@ -779,7 +779,7 @@ impl Organization {
         OrgPolicy::delete_all_by_organization(&self.uuid, conn).await?;
         Group::delete_all_by_organization(&self.uuid, conn).await?;
         OrganizationApiKey::delete_all_by_organization(&self.uuid, conn).await?;
-        secrets_manager::delete_all_by_organization(&self.uuid, conn).await?;
+        secrets_manager::delete_all_by_organization(&self.uuid, conn).await;
 
         conn.run(move |conn| {
             diesel::delete(organizations::table.filter(organizations::uuid.eq(self.uuid)))
@@ -1145,8 +1145,8 @@ impl Membership {
                         ),
                     )
                     .execute(conn)?;
-                    SmSecretLink::delete_all_to_personal_entries(&org_uuid, &user_uuid, conn)?;
-                    secrets_manager::delete_entries_of_member(&member_uuid, conn)?;
+                    SmSecretLink::delete_all_to_personal_entries(&org_uuid, &user_uuid, conn);
+                    secrets_manager::delete_entries_of_member(&member_uuid, conn);
                     Ok(converted)
                 })
                 .map_res("Error removing user from organization")

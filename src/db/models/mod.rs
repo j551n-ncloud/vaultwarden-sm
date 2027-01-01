@@ -46,10 +46,10 @@ pub use self::organization::{
     OrganizationApiKey, OrganizationId, custom_roles_enabled,
 };
 pub use self::secrets_manager::{
-    SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmGrantedAccess, SmLinkChange, SmPrincipal, SmProject,
-    SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId, SmSecretInfo, SmSecretVersion,
-    SmSecretVersionId, SmServiceAccount, SmServiceAccountId, SmSubject, SmUpdate, sm_groups_enabled, sm_is_supported,
-    sm_unsupported_error,
+    SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor, SmGrantedAccess, SmLinkChange, SmListed,
+    SmListing, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange,
+    SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView, SmServiceAccount,
+    SmServiceAccountId, SmSubject, SmUpdate, sm_groups_enabled, sm_is_supported, sm_unsupported_error,
 };
 #[cfg(test)]
 pub use self::secrets_manager::{SmEditor, test_flag as secrets_manager_test_flag};

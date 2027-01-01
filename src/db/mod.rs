@@ -683,6 +683,14 @@ pub mod test_db {
             }
         }
 
+        /// For routes which are called through Rocket, and get their connection from it.
+        pub fn db_pool(&self) -> super::DbPool {
+            super::DbPool {
+                pool: Some(self.pool.clone()),
+                semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            }
+        }
+
         pub fn conn(&self) -> DbConn {
             DbConn {
                 conn: Arc::new(Mutex::new(Some(self.pool.get().unwrap()))),

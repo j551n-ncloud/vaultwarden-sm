@@ -14,19 +14,17 @@ use diesel::{
 use serde_json::{Value, json};
 
 use crate::{
-    api::EmptyResult,
     db::{
         DbConn, DbConnInner,
         schema::{ciphers, sm_access_policies, sm_secret_links, sm_secrets, sm_service_accounts, users_organizations},
     },
-    error::MapResult,
     util::{JsonMap, format_date, is_valid_symmetric_encrypted_string, lcase_first, parse_date},
 };
 
 use super::{
     CipherId, Membership, MembershipId, OrganizationId, UserId,
     cipher::is_blob_value,
-    secrets_manager::{SmEditor, SmProjectId, SmSecretId, SmServiceAccountId, SmUpdate, has_tables},
+    secrets_manager::{SmEditor, SmProjectId, SmSecretId, SmServiceAccountId, SmUpdate, has_tables, or_log},
 };
 
 const LOGIN: i32 = 1;
@@ -390,27 +388,32 @@ impl SmConnection {
         })
     }
 
+    #[cfg(test)]
     pub async fn find_by_secret(secret_uuid: &SmSecretId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| Self::find(secret_uuid, conn).expect("Error loading the connection of a secret")).await
     }
 
     /// Of the secrets in the organization, or only in one of its projects.
+    pub(super) fn find_by_org_in(
+        org_uuid: &OrganizationId,
+        only_project: Option<&SmProjectId>,
+        conn: &mut DbConnInner,
+    ) -> Result<HashMap<SmSecretId, Self>, DieselError> {
+        let connections = connections!().filter(sm_secrets::org_uuid.eq(org_uuid));
+        let connections: Vec<Self> = match only_project {
+            Some(project_uuid) => connections.filter(sm_secrets::project_uuid.eq(project_uuid)).load(conn)?,
+            None => connections.load(conn)?,
+        };
+        Ok(connections.into_iter().map(|connection| (connection.link.secret_uuid.clone(), connection)).collect())
+    }
+
+    #[cfg(test)]
     pub async fn find_by_org(
         org_uuid: &OrganizationId,
         only_project: Option<&SmProjectId>,
         conn: &DbConn,
     ) -> HashMap<SmSecretId, Self> {
-        let connections: Vec<Self> = conn
-            .run(move |conn| {
-                let connections = connections!().filter(sm_secrets::org_uuid.eq(org_uuid));
-                match only_project {
-                    Some(project_uuid) => connections.filter(sm_secrets::project_uuid.eq(project_uuid)).load(conn),
-                    None => connections.load(conn),
-                }
-                .expect("Error loading the connections of secrets")
-            })
-            .await;
-        connections.into_iter().map(|connection| (connection.link.secret_uuid.clone(), connection)).collect()
+        conn.run(move |conn| Self::find_by_org_in(org_uuid, only_project, conn).unwrap()).await
     }
 
     pub(super) fn find(secret_uuid: &SmSecretId, conn: &mut DbConnInner) -> Result<Option<Self>, DieselError> {
@@ -546,25 +549,17 @@ impl SmSecretLink {
         select(exists(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq(secret_uuid)))).get_result(conn)
     }
 
-    /// [`Self::is_stored`] on a connection of its own.
-    pub async fn exists(secret_uuid: &SmSecretId, conn: &DbConn) -> bool {
-        conn.run(move |conn| Self::is_stored(secret_uuid, conn).expect("Error loading the connection of a secret"))
-            .await
-    }
-
     /// The secrets of the organization for which [`Self::is_stored`].
-    pub async fn secrets_in_org(org_uuid: &OrganizationId, conn: &DbConn) -> HashSet<SmSecretId> {
-        let uuids: Vec<SmSecretId> = conn
-            .run(move |conn| {
-                let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid)).select(sm_secrets::uuid);
-                sm_secret_links::table
-                    .filter(sm_secret_links::secret_uuid.eq_any(secrets))
-                    .select(sm_secret_links::secret_uuid)
-                    .load(conn)
-                    .expect("Error loading the connected secrets")
-            })
-            .await;
-        uuids.into_iter().collect()
+    pub(super) fn secrets_in_org(
+        org_uuid: &OrganizationId,
+        conn: &mut DbConnInner,
+    ) -> Result<HashSet<SmSecretId>, DieselError> {
+        let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid)).select(sm_secrets::uuid);
+        let uuids: Vec<SmSecretId> = sm_secret_links::table
+            .filter(sm_secret_links::secret_uuid.eq_any(secrets))
+            .select(sm_secret_links::secret_uuid)
+            .load(conn)?;
+        Ok(uuids.into_iter().collect())
     }
 
     /// Returns whether there was one.
@@ -575,16 +570,18 @@ impl SmSecretLink {
     }
 
     /// For an entry which is deleted for good. Explicit, since not every connection enforces the foreign keys.
-    pub(super) async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> EmptyResult {
+    ///
+    /// On the way of deleting an entry of the password manager, so an error is only logged.
+    pub(super) async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) {
         conn.run(move |conn| {
-            if !has_tables(conn) {
-                return Ok(());
+            if has_tables(conn) {
+                let deleted =
+                    diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
+                        .execute(conn);
+                or_log(deleted, "Disconnecting secrets from an entry");
             }
-            diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
-                .execute(conn)
-                .map_res("Error disconnecting secrets from a cipher")
         })
-        .await
+        .await;
     }
 
     /// For somebody who leaves the organization for good. A connection which only doesn't count for a while, see
@@ -593,19 +590,19 @@ impl SmSecretLink {
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
         conn: &mut DbConnInner,
-    ) -> Result<(), DieselError> {
+    ) {
         if !has_tables(conn) {
-            return Ok(());
+            return;
         }
         let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid)).select(sm_secrets::uuid);
         let entries = ciphers::table.filter(ciphers::user_uuid.eq(user_uuid)).select(ciphers::uuid);
-        diesel::delete(
+        let deleted = diesel::delete(
             sm_secret_links::table
                 .filter(sm_secret_links::secret_uuid.eq_any(secrets))
                 .filter(sm_secret_links::cipher_uuid.eq_any(entries)),
         )
-        .execute(conn)?;
-        Ok(())
+        .execute(conn);
+        or_log(deleted, "Disconnecting secrets from the entries of a person");
     }
 }
 
@@ -618,8 +615,8 @@ mod tests {
     use super::*;
     use crate::db::{
         models::{
-            Cipher, MembershipStatus, MembershipType, Organization, SmAccessPolicy, SmGrantedAccess, SmLinkChange,
-            SmProject, SmSecret, SmSecretChange, SmSecretInfo, SmSecretVersion, SmServiceAccount, User,
+            Cipher, MembershipStatus, MembershipType, Organization, SmAccessPolicy, SmActor, SmGrantedAccess,
+            SmLinkChange, SmProject, SmSecret, SmSecretChange, SmSecretInfo, SmSecretVersion, SmServiceAccount, User,
         },
         test_db,
     };
@@ -1025,7 +1022,7 @@ mod tests {
                 }),
                 ..SmSecretChange::default()
             };
-            stored.update(change, SmEditor::default(), &conn).await.unwrap();
+            stored.update(SmActor::Unchecked, change, SmEditor::default(), &conn).await.unwrap();
 
             // As connected, then saved with a new value, renamed, moved and deleted
             for (fields, expected) in [
@@ -1116,7 +1113,7 @@ mod tests {
         let org = test_db::organization(conn).await.uuid;
         let member = test_db::member(conn, &org, MembershipType::Owner, &[]).await.1;
         let project = SmProject::new(org.clone(), "2.project".into());
-        project.insert(conn).await.unwrap();
+        project.insert(SmActor::Unchecked, conn).await.unwrap();
         let mut account = SmServiceAccount::new(org.clone(), "2.machine".into());
         account.may_change_vault = true;
         let policy = SmAccessPolicy {
@@ -1124,12 +1121,12 @@ mod tests {
             project_uuid: project.uuid.clone(),
             can_write: true,
         };
-        account.insert(&[policy], conn).await.unwrap();
+        account.insert(SmActor::Unchecked, &[policy], conn).await.unwrap();
 
         let cipher = org_login(&org, conn).await;
         let secret = SmSecret::new(org.clone(), Some(project.uuid), "k".into(), "value".into(), "n".into());
         let link = request(&cipher, SmLinkField::Password);
-        assert_eq!(secret.insert(Some(link), conn).await.unwrap(), SmUpdate::Done);
+        assert_eq!(secret.insert(SmActor::Unchecked, Some(link), conn).await.unwrap(), SmUpdate::Done);
         Setup {
             org,
             member,
@@ -1181,7 +1178,8 @@ mod tests {
             }),
             ..SmSecretChange::default()
         };
-        let (result, entry) = secret.update(change, by_machine(&setup.account), conn).await.unwrap();
+        let (result, entry) =
+            secret.update(SmActor::Unchecked, change, by_machine(&setup.account), conn).await.unwrap();
         // The secret is saved either way
         assert_eq!(result, SmUpdate::Done);
         assert_eq!(SmSecret::find_by_uuid(&setup.secret, conn).await.unwrap().value, value);
@@ -1233,7 +1231,8 @@ mod tests {
                     }),
                     ..SmSecretChange::default()
                 };
-                let result = secret.update(change, by_machine(&setup.account), &conn).await.unwrap();
+                let result =
+                    secret.update(SmActor::Unchecked, change, by_machine(&setup.account), &conn).await.unwrap();
                 assert_eq!(result, (expected, None));
                 assert_eq!(Cipher::find_by_uuid(&setup.cipher, &conn).await.unwrap().data, after.data);
             }
@@ -1335,7 +1334,7 @@ mod tests {
                 service_account_uuid: None,
                 member_uuid: Some(setup.member.uuid),
             };
-            assert_eq!(secret.update(change, editor, &conn).await.unwrap(), (SmUpdate::Done, None));
+            assert_eq!(secret.update(SmActor::Unchecked, change, editor, &conn).await.unwrap(), (SmUpdate::Done, None));
         });
     }
 
@@ -1364,7 +1363,7 @@ mod tests {
                 };
                 let project_uuid = if let Some(can_write) = project {
                     let project = SmProject::new(org.clone(), "2.other".into());
-                    project.insert(&conn).await.unwrap();
+                    project.insert(SmActor::Unchecked, &conn).await.unwrap();
                     if let Some(can_write) = can_write {
                         let mut policies = SmGrantedAccess::find(&setup.account, &conn).await.unwrap().policies;
                         policies.push(SmAccessPolicy {
@@ -1372,7 +1371,9 @@ mod tests {
                             project_uuid: project.uuid.clone(),
                             can_write,
                         });
-                        let replaced = SmGrantedAccess::replace(&setup.account, policies, None, None, &conn).await;
+                        let replaced =
+                            SmGrantedAccess::replace(SmActor::Unchecked, &setup.account, policies, None, None, &conn)
+                                .await;
                         assert!(replaced.unwrap().is_ok());
                     }
                     Some(project.uuid)
@@ -1381,9 +1382,12 @@ mod tests {
                 };
                 let entry = Cipher::find_by_uuid(&setup.cipher, &conn).await.unwrap();
                 let other = SmSecret::new(org.clone(), project_uuid, "k".into(), "v".into(), "n".into());
-                assert_eq!(other.insert(Some(request(&entry, field)), &conn).await.unwrap(), SmUpdate::Done);
+                assert_eq!(
+                    other.insert(SmActor::Unchecked, Some(request(&entry, field)), &conn).await.unwrap(),
+                    SmUpdate::Done
+                );
                 if name.ends_with("trash") {
-                    assert_eq!(SmSecret::trash(&[other], &HashSet::new(), &conn).await.unwrap().len(), 1);
+                    assert_eq!(SmSecret::trash(SmActor::Unchecked, &[other], &conn).await.unwrap().len(), 1);
                 }
                 assert_eq!(change_both(&setup, "new", entry.updated_at, &conn).await, is_changed, "{name}");
             }
@@ -1473,7 +1477,8 @@ mod tests {
                     link,
                     ..SmSecretChange::default()
                 };
-                let (result, entry) = stored.update(change, SmEditor::default(), &conn).await.unwrap();
+                let (result, entry) =
+                    stored.update(SmActor::Unchecked, change, SmEditor::default(), &conn).await.unwrap();
                 assert_eq!(entry, None);
                 // Its revision is raised for a change only
                 let after = SmSecret::find_by_uuid(&secret, &conn).await.unwrap();
@@ -1540,7 +1545,10 @@ mod tests {
             assert_eq!(link().await, before);
             assert_eq!(SmSecret::find_by_uuid(&secret, &conn).await.unwrap().value, "own");
             let refused = SmSecret::new(org.clone(), None, "k".into(), "v".into(), "n".into());
-            assert_eq!(refused.insert(Some(outdated), &conn).await.unwrap(), SmUpdate::EntryConflict);
+            assert_eq!(
+                refused.insert(SmActor::Unchecked, Some(outdated), &conn).await.unwrap(),
+                SmUpdate::EntryConflict
+            );
             assert!(SmSecret::find_by_uuid(&refused.uuid, &conn).await.is_none());
 
             assert_eq!(update(None, SmLinkChange::Disconnect).await.0, SmUpdate::Done);
@@ -1594,7 +1602,7 @@ mod tests {
                 let connect = async |org: &OrganizationId, cipher: &Cipher| {
                     let secret = SmSecret::new(org.clone(), None, "k".into(), "v".into(), "n".into());
                     let link = Some(request(cipher, SmLinkField::Password));
-                    assert_eq!(secret.insert(link, &conn).await.unwrap(), SmUpdate::Done);
+                    assert_eq!(secret.insert(SmActor::Unchecked, link, &conn).await.unwrap(), SmUpdate::Done);
                     secret
                 };
                 let is_connected = async |secret: &SmSecret| {
@@ -1620,15 +1628,21 @@ mod tests {
                     link: SmLinkChange::Sync(request(&entry, SmLinkField::Password)),
                     ..SmSecretChange::default()
                 };
-                assert_eq!(secret.update(change, SmEditor::default(), &conn).await.unwrap().0, SmUpdate::Done);
+                assert_eq!(
+                    secret.update(SmActor::Unchecked, change, SmEditor::default(), &conn).await.unwrap().0,
+                    SmUpdate::Done
+                );
                 let ids = std::iter::once(&secret.uuid).collect();
-                SmSecret::trash(std::slice::from_ref(&secret), &HashSet::new(), &conn).await.unwrap();
-                assert!(SmSecret::restore(&ids, &first.org, &conn).await.unwrap());
+                SmSecret::trash(SmActor::Unchecked, std::slice::from_ref(&secret), &conn).await.unwrap();
+                assert!(SmSecret::restore(SmActor::Unchecked, &ids, &first.org, &conn).await.unwrap());
                 assert_eq!(state(&secret.uuid, &first.org, &conn).await, Some(SmLinkState::Synced));
-                SmSecret::trash(std::slice::from_ref(&secret), &HashSet::new(), &conn).await.unwrap();
+                SmSecret::trash(SmActor::Unchecked, std::slice::from_ref(&secret), &conn).await.unwrap();
                 let trash = SmSecretInfo::find_trashed_by_org(&first.org, &conn).await;
                 let trash = trash.iter().map(|secret| (&secret.uuid, secret.updated_at)).collect();
-                assert_eq!(SmSecret::empty_trash(&trash, &first.org, &conn).await.unwrap(), SmUpdate::Done);
+                assert_eq!(
+                    SmSecret::empty_trash(SmActor::Unchecked, &trash, &first.org, &conn).await.unwrap(),
+                    SmUpdate::Done
+                );
                 assert_eq!(all().await, 0);
 
                 // The member: only the entries which are theirs, and only in that organization
@@ -1687,7 +1701,8 @@ mod tests {
                             }),
                             ..SmSecretChange::default()
                         };
-                        let result = secret.update(change, by_machine(&setup.account), &conn).await.unwrap();
+                        let result =
+                            secret.update(SmActor::Unchecked, change, by_machine(&setup.account), &conn).await.unwrap();
                         (value, result.1.is_some())
                     });
                 }
@@ -1718,7 +1733,10 @@ mod tests {
             let stored = async || SmGrantedAccess::find(&account, &conn).await.unwrap();
             let replace = async |switch: Option<bool>, known: Option<String>| {
                 let policies = stored().await.policies;
-                SmGrantedAccess::replace(&account, policies, switch, known, &conn).await.unwrap().map(|a| a.version())
+                SmGrantedAccess::replace(SmActor::Unchecked, &account, policies, switch, known, &conn)
+                    .await
+                    .unwrap()
+                    .map(|a| a.version())
             };
             let on = stored().await;
             assert!(on.may_change_vault);
