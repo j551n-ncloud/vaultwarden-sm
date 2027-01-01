@@ -575,6 +575,19 @@ impl SmPrincipal {
         Ok(is_on_in(org_uuid, conn)? && confirmed_admin(self, org_uuid, conn)?.is_some())
     }
 
+    /// Whether this is a confirmed member of the organization, or a machine account of it. Also while it is off.
+    pub async fn is_of(&self, org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        match self {
+            Self::User(user_uuid) => {
+                Membership::find_confirmed_by_user_and_org(user_uuid, org_uuid, conn).await.is_some()
+            }
+            Self::Machine {
+                org_uuid: own_org,
+                ..
+            } => own_org == org_uuid,
+        }
+    }
+
     /// Whether there can be anything in the organization this may access, to refuse others before loading any of it.
     /// What it may access there is still up to [`Self::access_to`].
     pub async fn belongs_to(&self, org_uuid: &OrganizationId, conn: &DbConn) -> bool {
@@ -2938,22 +2951,29 @@ mod tests {
             }
             assert_eq!(all_ids(&conn).await.len(), 18);
 
-            // The cleanup of the official delete also works while it is off
-            SmSwitch::test_set(&own, false, &conn).await;
+            let switched = async || {
+                conn.run(|c| {
+                    sm_organizations::table.select(sm_organizations::org_uuid).load::<OrganizationId>(c).unwrap()
+                })
+                .await
+            };
+            assert_eq!(switched().await.len(), 2);
+
             Organization::find_by_uuid(&own, &conn).await.unwrap().delete(&conn).await.unwrap();
 
             assert_eq!(all_ids(&conn).await, others_ids);
-            SmSwitch::test_set(&other, true, &conn).await;
-            let switched = conn
-                .run(|c| sm_organizations::table.select(sm_organizations::org_uuid).load::<OrganizationId>(c).unwrap())
-                .await;
-            assert_eq!(switched, std::slice::from_ref(&other));
+            assert_eq!(switched().await, std::slice::from_ref(&other));
             // Like all events in Vaultwarden, those of a deleted organization stay until the event cleanup
             let (start, end) = (Utc::now().naive_utc() - TimeDelta::hours(1), Utc::now().naive_utc());
             for org_uuid in [&own, &other] {
                 let (events, _) = Event::find_secrets_manager_by_org(org_uuid, &start, &end, None, 200, &conn).await;
                 assert_eq!(events.len(), 1);
             }
+
+            // The cleanup of the official delete also works while it is off
+            SmSwitch::test_set(&other, false, &conn).await;
+            Organization::find_by_uuid(&other, &conn).await.unwrap().delete(&conn).await.unwrap();
+            assert_eq!(all_ids(&conn).await.len(), 0);
         });
     }
 

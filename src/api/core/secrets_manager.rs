@@ -127,14 +127,22 @@ async fn check_on(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
     Ok(())
 }
 
-/// A bulk route is like a path which doesn't exist while nothing is on, and if all it is about is off. `orgs` are
-/// those of the entries which exist. Otherwise the entries of organizations which are off are refused like missing ones.
-async fn check_bulk(orgs: &[OrganizationId], conn: &DbConn) -> EmptyResult {
-    let mut is_on = orgs.is_empty() && SmSwitch::is_any_on(conn).await;
-    for org_id in orgs {
-        is_on = is_on || SmSwitch::is_on(org_id, conn).await;
+/// A bulk route is like a path which doesn't exist while nothing is on, and if all it names is in organizations of the
+/// caller which are off. `orgs` are those of the entries which exist. For everybody else an entry of an organization
+/// which is off looks exactly like one which doesn't exist, so that they can't tell the two apart.
+async fn check_bulk(principal: &SmPrincipal, orgs: &[OrganizationId], conn: &DbConn) -> EmptyResult {
+    if !SmSwitch::is_any_on(conn).await {
+        not_found!("The Secrets Manager is off for every organization")
     }
-    if !is_on {
+    let (mut is_one_on, mut is_own_off) = (false, false);
+    for org_id in orgs {
+        if SmSwitch::is_on(org_id, conn).await {
+            is_one_on = true;
+        } else if principal.is_of(org_id, conn).await {
+            is_own_off = true;
+        }
+    }
+    if is_own_off && !is_one_on {
         not_found!("The Secrets Manager is off for all of these entries")
     }
     Ok(())
@@ -303,7 +311,8 @@ async fn delete_projects(ids: Json<Vec<SmProjectId>>, headers: Headers, conn: Db
     for id in unique_ids(&ids)? {
         found.extend(SmProject::find_by_uuid(id, &conn).await);
     }
-    check_bulk(&found.iter().map(|project| project.org_uuid.clone()).collect::<Vec<_>>(), &conn).await?;
+    check_bulk(&headers.principal, &found.iter().map(|project| project.org_uuid.clone()).collect::<Vec<_>>(), &conn)
+        .await?;
     let mut allowed = Vec::new();
     for project in found {
         if headers.principal.is_admin_of(&project.org_uuid, &conn).await {
@@ -823,9 +832,23 @@ async fn update_secret(
         let user_ids = cipher.update_users_revision(conn).await;
         nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &user_ids, None, None, conn).await;
     }
-    let target = SmEventTarget::VaultEntry(&cipher_id, &secret.uuid);
-    log_sm_event(EventType::CipherUpdated, target, &secret.org_uuid, headers, conn).await;
+    log_entry_event(&cipher_id, &secret.uuid, &secret.org_uuid, headers, conn).await;
     Ok((true, view))
+}
+
+/// The event of the password manager for an entry which a machine account changed together with its secret. The entry
+/// is changed by now, so it is written also if the organization was switched off since then.
+async fn log_entry_event(
+    cipher_id: &CipherId,
+    secret_id: &SmSecretId,
+    org_id: &OrganizationId,
+    headers: &SmHeaders,
+    conn: &DbConn,
+) {
+    let target = SmEventTarget::VaultEntry(cipher_id, secret_id);
+    if let Some(event) = sm_event(EventType::CipherUpdated, target, org_id, headers) {
+        event.save(conn).await.unwrap_or(());
+    }
 }
 
 /// The error for a change of a secret which was refused.
@@ -853,7 +876,7 @@ async fn delete_secrets(ids: Json<Vec<SmSecretId>>, headers: SmHeaders, conn: Db
     for id in &ids_once {
         orgs.extend(SmSecret::org_of(id, &conn).await);
     }
-    check_bulk(&orgs, &conn).await?;
+    check_bulk(&headers.principal, &orgs, &conn).await?;
     for id in ids_once {
         if let Some(secret) = SmSecret::find_by_uuid(id, &conn).await
             && headers.principal.access_to_secret(&secret, &conn).await.write
@@ -1080,7 +1103,8 @@ async fn delete_service_accounts(ids: Json<Vec<SmServiceAccountId>>, headers: He
     for id in unique_ids(&ids)? {
         found.extend(SmServiceAccount::find_by_uuid(id, &conn).await);
     }
-    check_bulk(&found.iter().map(|account| account.org_uuid.clone()).collect::<Vec<_>>(), &conn).await?;
+    check_bulk(&headers.principal, &found.iter().map(|account| account.org_uuid.clone()).collect::<Vec<_>>(), &conn)
+        .await?;
     let mut allowed = Vec::new();
     for account in found {
         if headers.principal.is_admin_of(&account.org_uuid, &conn).await {
@@ -1949,6 +1973,34 @@ mod tests {
                 deleted["data"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap(), &r["error"])).collect();
             assert_eq!(errors[&**project_id], &json!("access denied"));
             assert_eq!(errors[&*own.uuid], &Value::Null);
+
+            // For somebody else an entry of the organization which is off looks like one which doesn't exist
+            let stranger = test_db::member(&conn, &other, MembershipType::Owner, &[]).await.1;
+            let random = crate::util::get_uuid();
+            for (off_id, kind) in [(&**project_id, 0), (&**secret_id, 1), (&**account_id, 2)] {
+                let ask = async |member: &Membership, id: &str| {
+                    let current = headers(member, &conn).await;
+                    let ids = json!([id]);
+                    match kind {
+                        0 => delete_projects(body(ids), current, db.conn(), nt).await,
+                        1 => delete_secrets(body(ids), current.into(), db.conn()).await,
+                        _ => delete_service_accounts(body(ids), current, db.conn()).await,
+                    }
+                    .map(|json| json.0.to_string().replace(id, "id"))
+                    .map_err(|e| e.get_code())
+                };
+                let unknown = ask(&stranger, &random).await;
+                assert!(unknown.as_ref().is_ok_and(|answer| answer.contains("access denied")), "{kind}");
+                assert_eq!(ask(&stranger, off_id).await, unknown, "{kind}");
+                // Its own members get the answer of a path which doesn't exist
+                assert_eq!(ask(&member, off_id).await, Err(404), "{kind}");
+            }
+
+            // The event of the entry is one of the password manager, written also when the switch is off by now
+            let cipher = CipherId::from(crate::util::get_uuid());
+            let count = Event::count_by_org(&org, &conn).await;
+            log_entry_event(&cipher, secret_id, &org, &as_machine(), &conn).await;
+            assert_eq!(Event::count_by_org(&org, &conn).await, count + 1);
 
             // And all is there again
             SmSwitch::test_set(&org, true, &conn).await;

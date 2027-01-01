@@ -553,7 +553,7 @@ mod tests {
     use crate::{
         auth::ClientIp,
         db::{
-            models::{Device, User},
+            models::{Device, SmSwitch, User},
             test_db,
         },
     };
@@ -563,22 +563,37 @@ mod tests {
     fn clients_cannot_collect_events_of_the_secrets_manager() {
         test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
             let conn = db.conn();
-            let org = test_db::organization(&conn).await.uuid;
-            let (user, _) = test_db::member(&conn, &org, MembershipType::Owner, &[]).await;
-            let events: Vec<_> = (EventType::SecretRetrieved as i32..EventType::SendCreatedText as i32)
-                .map(|t| json!({"type": t, "date": "2027-01-01T00:00:00Z", "organizationId": org}))
-                .collect();
-            let headers = Headers {
-                host: "http://localhost".into(),
-                device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 9),
-                user,
-                ip: ClientIp {
-                    ip: "127.0.0.1".parse().unwrap(),
-                },
-            };
-            let data = Json(serde_json::from_value(Value::Array(events)).unwrap());
-            post_events_collect(data, headers, db.conn()).await.unwrap();
-            assert_eq!(Event::count_by_org(&org, &conn).await, 0);
+            let accepted = EventType::OrganizationClientExportedVault as i32;
+            for is_on in [false, true] {
+                let org = test_db::organization(&conn).await.uuid;
+                if is_on {
+                    SmSwitch::test_set(&org, true, &conn).await;
+                }
+                let (user, _) = test_db::member(&conn, &org, MembershipType::Owner, &[]).await;
+                // The last one is accepted, so the others are refused and not lost on the way
+                let events: Vec<_> = (EventType::SecretRetrieved as i32..EventType::SendCreatedText as i32)
+                    .chain([accepted])
+                    .map(|t| json!({"type": t, "date": "2027-01-01T00:00:00Z", "organizationId": org}))
+                    .collect();
+                let headers = Headers {
+                    host: "http://localhost".into(),
+                    device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 9),
+                    user,
+                    ip: ClientIp {
+                        ip: "127.0.0.1".parse().unwrap(),
+                    },
+                };
+                let data = Json(serde_json::from_value(Value::Array(events)).unwrap());
+                post_events_collect(data, headers, db.conn()).await.unwrap();
+                let stored: Vec<i32> = conn
+                    .run(move |c| {
+                        use crate::db::schema::event;
+                        use diesel::prelude::*;
+                        event::table.filter(event::org_uuid.eq(org)).select(event::event_type).load(c).unwrap()
+                    })
+                    .await;
+                assert_eq!(stored, [accepted], "on: {is_on}");
+            }
         });
     }
 
