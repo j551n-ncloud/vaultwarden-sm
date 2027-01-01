@@ -780,8 +780,8 @@ mod tests {
     use crate::db::{
         models::{
             Cipher, MembershipStatus, MembershipType, Organization, SmAccessPolicy, SmActor, SmGrantedAccess,
-            SmLinkChange, SmProject, SmSecret, SmSecretChange, SmSecretInfo, SmSecretVersion, SmServiceAccount, User,
-            sm_repair_at_start,
+            SmLinkChange, SmProject, SmSecret, SmSecretChange, SmSecretInfo, SmSecretVersion, SmServiceAccount,
+            SmSwitch, User, sm_repair_at_start,
         },
         test_db,
     };
@@ -1798,8 +1798,11 @@ mod tests {
                 entry.deleted_at = Some(Utc::now().naive_utc());
                 entry.save(&conn).await.unwrap();
                 assert_eq!(all().await, 1);
+                // The cleanup doesn't care about the switch
+                SmSwitch::test_set(&first.org, false, &conn).await;
                 entry.delete(&conn).await.unwrap();
                 assert_eq!(all().await, 0);
+                SmSwitch::test_set(&first.org, true, &conn).await;
                 let mut secret = SmSecret::find_by_uuid(&first.secret, &conn).await.unwrap();
 
                 // The secret: in the trash it stays and works again after a restore
@@ -2048,8 +2051,11 @@ mod tests {
             .await;
             assert!(unknown.has_status(MembershipStatus::Confirmed));
 
+            // The repair runs also for an organization which is off
+            SmSwitch::test_set(&org, false, &conn).await;
             for _start in 0..2 {
                 sm_repair_at_start(&conn).await;
+                assert!(!SmSwitch::is_on(&org, &conn).await);
                 assert_eq!(state(&of_kept.uuid, &org, &conn).await, Some(SmLinkState::Synced));
                 assert_eq!(owner_of(&of_kept.uuid, &conn).await, Some(kept.uuid.clone()));
                 assert_eq!(state(&of_newcomer.uuid, &org, &conn).await, Some(SmLinkState::Synced));

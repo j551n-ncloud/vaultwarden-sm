@@ -22,7 +22,7 @@ use rocket::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use super::events::{SmEventTarget, log_sm_event, sm_event, try_log_sm_event};
+use super::events::{SmEventTarget, log_sm_event, sm_event};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
@@ -426,16 +426,12 @@ async fn get_project_secrets(project_id: SmProjectId, headers: SmHeaders, conn: 
 
 #[get("/secrets/<secret_id>")]
 async fn get_secret(secret_id: SmSecretId, headers: SmHeaders, conn: DbConn) -> JsonResult {
-    let Some(read) = SmSecretRead::load(&headers.principal, &secret_id, false, &conn).await? else {
-        not_found!("Secret doesn't exist, or no access to it")
-    };
     let SmSecretRead {
         secret,
         access,
         view,
         ..
-    } = read;
-    log_secret_read(&secret, &headers, &conn).await?;
+    } = read_secret(&secret_id, false, &headers, &conn).await?;
 
     let mut json = secret_json(&headers.principal, &secret, access, &view);
     json["value"] = Value::String(secret.value);
@@ -676,19 +672,23 @@ async fn log_secret_event(
     log_sm_event(event_type, SmEventTarget::Secret(id), org_id, headers, conn).await;
 }
 
-/// For the requests which hand out values. If the event can't be saved, for example while the database is locked for
-/// too long, they fail: the event log has to tell about every value which left the server.
-async fn log_secret_read(secret: &SmSecret, headers: &SmHeaders, conn: &DbConn) -> EmptyResult {
-    let target = SmEventTarget::Secret(&secret.uuid);
-    match try_log_sm_event(EventType::SecretRetrieved, target, &secret.org_uuid, headers, conn).await {
-        Ok(true) => Ok(()),
-        // Switched off since the secret was read
-        Ok(false) => not_found!("The Secrets Manager is off for the organization"),
-        Err(error) => {
-            let log = format!("The event of a read can't be saved, so nothing is handed out: {error:#?}");
-            err_code!("The event log can't be written right now. Try again.", log, 503)
-        }
-    }
+/// A secret for a request which hands out values, with the event "Accessed secret". If that can't be saved, for example
+/// while the database is locked for too long, the request fails: the event log has to tell about every value which left
+/// the server.
+async fn read_secret(
+    id: &SmSecretId,
+    with_versions: bool,
+    headers: &SmHeaders,
+    conn: &DbConn,
+) -> ApiResult<SmSecretRead> {
+    let event_of = |secret: &SmSecret| {
+        let target = SmEventTarget::Secret(&secret.uuid);
+        sm_event(EventType::SecretRetrieved, target, &secret.org_uuid, headers)
+    };
+    let Some(read) = SmSecretRead::load(&headers.principal, id, with_versions, event_of, conn).await? else {
+        not_found!("Secret doesn't exist, or no access to it")
+    };
+    Ok(read)
 }
 
 #[post("/organizations/<org_id>/secrets", data = "<data>")]
@@ -967,11 +967,8 @@ async fn empty_trash(
 /// The values the secret had before, the newest first.
 #[get("/secrets/<secret_id>/versions")]
 async fn get_secret_versions(secret_id: SmSecretId, headers: SmHeaders, conn: DbConn) -> JsonResult {
-    let Some(read) = SmSecretRead::load(&headers.principal, &secret_id, true, &conn).await? else {
-        not_found!("Secret doesn't exist, or no access to it")
-    };
     // It hands out values, like getting the secret itself
-    log_secret_read(&read.secret, &headers, &conn).await?;
+    let read = read_secret(&secret_id, true, &headers, &conn).await?;
     let versions: Vec<Value> = read
         .versions
         .iter()
@@ -1862,6 +1859,25 @@ mod tests {
                             .await,
                         ),
                     ),
+                    (
+                        "link",
+                        code_of(
+                            put_secret(secret_id.clone(), body(json!({"link": null})), again(), db.conn(), nt).await,
+                        ),
+                    ),
+                    (
+                        "link restore",
+                        code_of(
+                            restore_secret_version(
+                                secret_id.clone(),
+                                body(json!({"versionId": version, "link": null})),
+                                again(),
+                                db.conn(),
+                                nt,
+                            )
+                            .await,
+                        ),
+                    ),
                     ("delete secrets", code_of(delete_secrets(body(json!([secret_id])), again(), db.conn()).await)),
                     ("delete trashed", code_of(delete_secrets(body(json!([trashed.uuid])), again(), db.conn()).await)),
                 ]);
@@ -2004,6 +2020,9 @@ mod tests {
             let count = Event::count_by_org(&org, &conn).await;
             log_entry_event(&cipher, secret_id, &org, &as_machine(), &conn).await;
             assert_eq!(Event::count_by_org(&org, &conn).await, count + 1);
+            // Also those of a write which was allowed before the switch: the writer drops nothing
+            log_secret_event(EventType::SecretEdited, secret_id, &org, &as_machine(), &conn).await;
+            assert_eq!(Event::count_by_org(&org, &conn).await, count + 2);
 
             // And all is there again
             SmSwitch::test_set(&org, true, &conn).await;
@@ -2083,6 +2102,13 @@ mod tests {
             .await;
             assert_eq!(code_of(put(&owner, false).await), 503);
             assert!(SmSwitch::is_on(&org, &conn).await);
+            conn.run(|c| {
+                use diesel::connection::SimpleConnection;
+                c.batch_execute("DROP TRIGGER no_event").unwrap();
+            })
+            .await;
+            assert_eq!(put(&owner, false).await.unwrap().0, json!({"enabled": false}));
+            assert_eq!(events().await.len(), 2);
         });
     }
 
@@ -2111,6 +2137,55 @@ mod tests {
             assert!(done.is_empty());
             assert_eq!(SmProject::find_by_org(&org, &conn).await.len(), 1);
             assert!(SmServiceAccount::find_by_org(&org, &conn).await.is_empty());
+
+            // The writes which change or remove something that is there
+            SmSwitch::test_set(&org, true, &conn).await;
+            let mut account = SmServiceAccount::new(org.clone(), encrypted("machine"));
+            assert!(account.insert(SmActor::Of(&owner), &[], &conn).await.unwrap());
+            let (token, _) = SmAccessToken::new(account.uuid.clone(), "n".into(), "p".into(), "k".into(), None);
+            assert!(token.insert(SmActor::Of(&owner), &conn).await.unwrap());
+            let new_secret = || SmSecret::new(org.clone(), None, encrypted("k"), encrypted("v"), encrypted("n"));
+            let (mut live, trashed) = (new_secret(), new_secret());
+            live.insert(SmActor::Unchecked, None, &conn).await.unwrap();
+            trashed.insert(SmActor::Unchecked, None, &conn).await.unwrap();
+            SmSecret::trash(SmActor::Unchecked, std::slice::from_ref(&trashed), &conn).await.unwrap();
+            let trashed_at = SmSecretInfo::find_trashed_by_org(&org, &conn).await[0].updated_at;
+            SmSwitch::test_set(&org, false, &conn).await;
+
+            let change = SmSecretChange {
+                value: Some(encrypted("newer")),
+                ..SmSecretChange::default()
+            };
+            let (updated, _) = live.update(SmActor::Of(&owner), change, SmEditor::default(), &conn).await.unwrap();
+            assert_eq!(updated, SmUpdate::Gone);
+            let moved = SmSecret::trash(SmActor::Of(&owner), std::slice::from_ref(&live), &conn).await.unwrap();
+            assert!(moved.is_empty());
+            let ids = HashSet::from([&trashed.uuid]);
+            assert!(!SmSecret::restore(SmActor::Of(&owner), &ids, &org, &conn).await.unwrap());
+            let revisions = HashMap::from([(&trashed.uuid, trashed_at)]);
+            let emptied = SmSecret::empty_trash(SmActor::Of(&owner), &revisions, &org, &conn).await.unwrap();
+            assert_eq!(emptied, SmUpdate::Gone);
+            assert!(!account.rename(SmActor::Of(&owner), encrypted("other"), &conn).await.unwrap());
+            let removed =
+                SmServiceAccount::delete(SmActor::Of(&owner), std::slice::from_ref(&account), &conn).await.unwrap();
+            assert!(removed.is_empty());
+            let (other, _) = SmAccessToken::new(account.uuid.clone(), "n".into(), "p".into(), "k".into(), None);
+            assert!(!other.insert(SmActor::Of(&owner), &conn).await.unwrap());
+            let ids = HashSet::from([&token.uuid]);
+            assert!(!SmAccessToken::revoke(SmActor::Of(&owner), &ids, &account.uuid, &conn).await.unwrap());
+            let granted =
+                SmGrantedAccess::replace(SmActor::Of(&owner), &account.uuid, vec![], Some(true), None, &conn).await;
+            assert!(matches!(granted.unwrap(), Err(SmUpdate::Gone)));
+            let entries = SmProjectAccess {
+                entries: HashMap::new(),
+            };
+            let replaced =
+                entries.replace(SmActor::Of(&owner), &project, None, HashMap::new(), |_| None, &conn).await.unwrap();
+            assert!(matches!(replaced, Err(SmUpdate::Gone)));
+
+            assert_eq!(SmSecret::find_by_uuid(&live.uuid, &conn).await.unwrap().value, encrypted("v"));
+            assert_eq!(SmSecretInfo::find_trashed_by_org(&org, &conn).await.len(), 1);
+            assert_eq!(SmAccessToken::find_by_service_account(&account.uuid, &conn).await.len(), 1);
         });
     }
 
@@ -3379,6 +3454,8 @@ mod tests {
                 team.name = "renamed".into();
                 team.save(&conn).await.unwrap();
                 assert_eq!(entry_rows(&conn).await, 4);
+                // The cleanup doesn't care about the switch
+                SmSwitch::test_set(&org.uuid, false, &conn).await;
 
                 Membership::find_by_uuid(&member.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
                 assert_eq!(entry_rows(&conn).await, 3);
@@ -4841,7 +4918,7 @@ mod tests {
                 loaded();
                 let listing = SmListing::load(&reader, &org, SmListed::All, &conn).await.unwrap();
                 assert_eq!((listing.secrets.len(), loaded()), (3, 1));
-                let read = SmSecretRead::load(&reader, &secrets[0].uuid, true, &conn).await.unwrap();
+                let read = SmSecretRead::load(&reader, &secrets[0].uuid, true, |_| None, &conn).await.unwrap();
                 assert_eq!((read.is_some(), loaded()), (true, 1));
                 let change = SmSecretChange {
                     project: SmProjectChange::MoveTo(Some(projects[1].uuid.clone())),

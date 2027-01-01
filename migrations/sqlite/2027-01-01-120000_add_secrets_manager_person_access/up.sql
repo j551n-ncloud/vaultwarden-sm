@@ -44,15 +44,18 @@ SELECT sm_secret_links.secret_uuid, sm_secret_links.cipher_uuid, sm_secret_links
 FROM sm_secret_links, ciphers
 WHERE ciphers.uuid = sm_secret_links.cipher_uuid AND ciphers.organization_uuid IS NULL;
 
--- The Secrets Manager is on for an organization with a row here, and off without one
+-- What was decided for an organization about the Secrets Manager: on or off, when, and by which membership (NULL for this
+-- migration and the start of the server). Without a row nothing was decided yet, and it is off.
 CREATE TABLE sm_organizations (
-    org_uuid   TEXT     NOT NULL PRIMARY KEY,
-    enabled_at DATETIME NOT NULL
+    org_uuid               TEXT     NOT NULL PRIMARY KEY,
+    enabled                BOOLEAN  NOT NULL,
+    changed_at             DATETIME NOT NULL,
+    changed_by_member_uuid TEXT
 );
 
 -- On for those which use it already
-INSERT INTO sm_organizations (org_uuid, enabled_at)
-SELECT uuid, CURRENT_TIMESTAMP FROM organizations
+INSERT INTO sm_organizations (org_uuid, enabled, changed_at)
+SELECT uuid, TRUE, CURRENT_TIMESTAMP FROM organizations
 WHERE uuid IN (SELECT org_uuid FROM sm_projects)
     OR uuid IN (SELECT org_uuid FROM sm_secrets)
     OR uuid IN (SELECT org_uuid FROM sm_service_accounts);

@@ -108,12 +108,34 @@ fn lock_for_writing(conn: &mut DbConnInner) -> QueryResult<()> {
     Ok(())
 }
 
-/// The Secrets Manager of one organization is on with a row, and off without one.
+/// What was decided for one organization. Without a row nothing was decided, and its Secrets Manager is off. A row which
+/// says off keeps it off, whatever the organization has stored, see [`switch_on_what_is_used`].
 #[derive(Insertable)]
 #[diesel(table_name = sm_organizations)]
 pub struct SmSwitch {
     pub org_uuid: OrganizationId,
-    pub enabled_at: NaiveDateTime,
+    pub enabled: bool,
+    pub changed_at: NaiveDateTime,
+    /// The Owner who decided, `None` for the migration and the start of the server
+    pub changed_by_member_uuid: Option<MembershipId>,
+}
+
+impl SmSwitch {
+    fn new(org_uuid: OrganizationId, enabled: bool, changed_by_member_uuid: Option<MembershipId>) -> Self {
+        Self {
+            org_uuid,
+            enabled,
+            changed_at: Utc::now().naive_utc(),
+            changed_by_member_uuid,
+        }
+    }
+
+    /// Within a transaction which has written before.
+    fn store(&self, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(&self.org_uuid))).execute(conn)?;
+        diesel::insert_into(sm_organizations::table).values(self).execute(conn)?;
+        Ok(())
+    }
 }
 
 /// What came of [`SmSwitch::set`].
@@ -134,7 +156,8 @@ fn is_on_in(org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bo
     }
     let row = sm_organizations::table
         .inner_join(organizations::table.on(organizations::uuid.eq(sm_organizations::org_uuid)))
-        .filter(sm_organizations::org_uuid.eq(org_uuid));
+        .filter(sm_organizations::org_uuid.eq(org_uuid))
+        .filter(sm_organizations::enabled.eq(true));
     select(exists(row.select(sm_organizations::org_uuid))).get_result(conn)
 }
 
@@ -168,6 +191,7 @@ impl SmSwitch {
                     select(exists(
                         sm_organizations::table
                             .inner_join(organizations::table.on(organizations::uuid.eq(sm_organizations::org_uuid)))
+                            .filter(sm_organizations::enabled.eq(true))
                             .select(sm_organizations::org_uuid),
                     ))
                     .get_result(conn),
@@ -192,7 +216,8 @@ impl SmSwitch {
     }
 
     /// Switches it on or off, only for an Owner. The event is saved together with the change, or neither is.
-    /// Nothing else is changed or deleted.
+    /// The decision is stored also if nothing was decided before and it stays off. Only a change of whether it is on has
+    /// an event. Nothing else is changed or deleted.
     pub async fn set(
         principal: &SmPrincipal,
         org_uuid: &OrganizationId,
@@ -210,21 +235,21 @@ impl SmSwitch {
                 conn.transaction::<_, DieselError, _>(|conn| {
                     lock_for_writing(conn)?;
                     let member = confirmed_admin(principal, org_uuid, conn)?;
-                    if member.is_none_or(|m| m.atype != MembershipType::Owner) {
+                    let Some(owner) = member.filter(|m| m.atype == MembershipType::Owner) else {
                         return Ok(SmSwitched::Refused);
-                    }
-                    if is_on_in(org_uuid, conn)? == enabled {
+                    };
+                    let decided: Option<bool> = sm_organizations::table
+                        .filter(sm_organizations::org_uuid.eq(org_uuid))
+                        .select(sm_organizations::enabled)
+                        .first(conn)
+                        .optional()?;
+                    if decided == Some(enabled) {
                         return Ok(SmSwitched::Unchanged);
                     }
-                    if enabled {
-                        let row = Self {
-                            org_uuid: org_uuid.clone(),
-                            enabled_at: Utc::now().naive_utc(),
-                        };
-                        diesel::insert_into(sm_organizations::table).values(&row).execute(conn)?;
-                    } else {
-                        diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))
-                            .execute(conn)?;
+                    Self::new(org_uuid.clone(), enabled, Some(owner.uuid)).store(conn)?;
+                    // Nothing was decided and it stays off
+                    if decided.is_none() && !enabled {
+                        return Ok(SmSwitched::Unchanged);
                     }
                     if let Some(event) = &event
                         && let Err(e) = diesel::insert_into(event::table).values(event).execute(conn)
@@ -251,40 +276,8 @@ impl SmSwitch {
     /// Without an event, for tests.
     #[cfg(test)]
     pub async fn test_set(org_uuid: &OrganizationId, enabled: bool, conn: &DbConn) {
-        conn.run(move |conn| {
-            diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))
-                .execute(conn)
-                .unwrap();
-            if enabled {
-                let row = Self {
-                    org_uuid: org_uuid.clone(),
-                    enabled_at: Utc::now().naive_utc(),
-                };
-                diesel::insert_into(sm_organizations::table).values(&row).execute(conn).unwrap();
-            }
-        })
-        .await;
+        conn.run(move |conn| Self::new(org_uuid.clone(), enabled, None).store(conn).unwrap()).await;
     }
-}
-
-/// Saves an event unless the organization is off by now, which is checked in the same transaction. Returns `false`
-/// without saving it then.
-pub async fn save_sm_event(event: &Event, org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
-    conn.run(move |conn| {
-        if !has_tables(conn) {
-            return Ok(false);
-        }
-        conn.transaction::<_, DieselError, _>(|conn| {
-            lock_for_writing(conn)?;
-            if !is_on_in(org_uuid, conn)? {
-                return Ok(false);
-            }
-            diesel::insert_into(event::table).values(event).execute(conn)?;
-            Ok(true)
-        })
-        .map_res("Error saving event")
-    })
-    .await
 }
 
 fn project_exists(uuid: &SmProjectId, org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
@@ -1249,6 +1242,27 @@ fn sweep(conn: &mut DbConnInner) {
     );
 }
 
+/// Switches on every organization which nothing was decided about and which has a project, a secret, also one in the
+/// trash, or a machine account. The migration did that for those of its moment, but the released image of this fork can
+/// have added more since, and it knows no switch. Within a transaction which has written before.
+fn switch_on_what_is_used(conn: &mut DbConnInner) -> QueryResult<()> {
+    let undecided: Vec<OrganizationId> = organizations::table
+        .select(organizations::uuid)
+        .filter(organizations::uuid.ne_all(sm_organizations::table.select(sm_organizations::org_uuid)))
+        .filter(
+            organizations::uuid
+                .eq_any(sm_projects::table.select(sm_projects::org_uuid))
+                .or(organizations::uuid.eq_any(sm_secrets::table.select(sm_secrets::org_uuid)))
+                .or(organizations::uuid.eq_any(sm_service_accounts::table.select(sm_service_accounts::org_uuid))),
+        )
+        .load(conn)?;
+    for org_uuid in undecided {
+        info!("Secrets Manager: on for the organization {org_uuid}, which uses it already");
+        SmSwitch::new(org_uuid, true, None).store(conn)?;
+    }
+    Ok(())
+}
+
 /// At each start of the server, for what happened while another image ran on this database: the official one, or the
 /// released one of this fork. Never fatal.
 pub async fn sm_repair_at_start(conn: &DbConn) {
@@ -1257,6 +1271,14 @@ pub async fn sm_repair_at_start(conn: &DbConn) {
             return;
         }
         sweep(conn);
+        // After the sweep, which removes what is left of organizations which are gone
+        or_log(
+            conn.transaction(|conn| {
+                lock_for_writing(conn)?;
+                switch_on_what_is_used(conn)
+            }),
+            "Switching on what is used already",
+        );
         or_log(
             conn.transaction(|conn| {
                 lock_for_writing(conn)?;
@@ -1666,47 +1688,70 @@ pub struct SmSecretRead {
 }
 
 impl SmSecretRead {
-    /// `None` also without read access. Not in the trash.
+    /// `None` also without read access, which there is none of while the organization is off. Not in the trash.
+    ///
+    /// The event of `event_of` is saved in the same transaction, which first keeps everybody else from writing. So
+    /// nothing is handed out without its event, and nothing after the organization was switched off.
     pub async fn load(
         principal: &SmPrincipal,
         uuid: &SmSecretId,
         with_versions: bool,
+        event_of: impl FnOnce(&SmSecret) -> Option<Event> + Send,
         conn: &DbConn,
     ) -> ApiResult<Option<Self>> {
-        conn.run(move |conn| {
-            conn.transaction::<_, DieselError, _>(|conn| {
-                let secret: Option<SmSecret> = sm_secrets::table
-                    .filter(sm_secrets::uuid.eq(uuid))
-                    .filter(sm_secrets::deleted_at.is_null())
-                    .first(conn)
-                    .optional()?;
-                let Some(secret) = secret else {
-                    return Ok(None);
-                };
-                let rights = SmActor::Of(principal).rights_in(&secret.org_uuid, conn)?;
-                let access = rights.access_to_secret(&secret, conn)?;
-                if !access.read {
-                    return Ok(None);
-                }
-                let versions = if with_versions {
-                    sm_secret_versions::table
-                        .filter(sm_secret_versions::secret_uuid.eq(uuid))
-                        .order(sm_secret_versions::version_date.desc())
-                        .load(conn)?
-                } else {
-                    Vec::new()
-                };
-                Ok(Some(Self {
-                    access,
-                    view: SmSecretView::load_in(principal, &secret, conn)?,
-                    is_admin: rights.is_admin(),
-                    versions,
-                    secret,
-                }))
+        let is_logged = CONFIG.org_events_enabled();
+        let mut is_event_failed = false;
+        let failed = &mut is_event_failed;
+        let read = conn
+            .run(move |conn| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    if is_logged {
+                        lock_for_writing(conn).inspect_err(|_| *failed = true)?;
+                    }
+                    let secret: Option<SmSecret> = sm_secrets::table
+                        .filter(sm_secrets::uuid.eq(uuid))
+                        .filter(sm_secrets::deleted_at.is_null())
+                        .first(conn)
+                        .optional()?;
+                    let Some(secret) = secret else {
+                        return Ok(None);
+                    };
+                    let rights = SmActor::Of(principal).rights_in(&secret.org_uuid, conn)?;
+                    let access = rights.access_to_secret(&secret, conn)?;
+                    if !access.read {
+                        return Ok(None);
+                    }
+                    let versions = if with_versions {
+                        sm_secret_versions::table
+                            .filter(sm_secret_versions::secret_uuid.eq(uuid))
+                            .order(sm_secret_versions::version_date.desc())
+                            .load(conn)?
+                    } else {
+                        Vec::new()
+                    };
+                    let read = Self {
+                        access,
+                        view: SmSecretView::load_in(principal, &secret, conn)?,
+                        is_admin: rights.is_admin(),
+                        versions,
+                        secret,
+                    };
+                    if let Some(event) = event_of(&read.secret) {
+                        diesel::insert_into(event::table)
+                            .values(&event)
+                            .execute(conn)
+                            .inspect_err(|_| *failed = true)?;
+                    }
+                    Ok(Some(read))
+                })
+                .map_res("Error loading a secret")
             })
-            .map_res("Error loading a secret")
-        })
-        .await
+            .await;
+        if is_event_failed && let Err(e) = &read {
+            let log = format!("The event of a read can't be saved, so nothing is handed out: {e:#?}");
+            err_code!("The event log can't be written right now. Try again.", log, 503)
+        }
+        read
     }
 }
 
@@ -2638,11 +2683,17 @@ fn delete_organization_data(org_uuid: &OrganizationId, conn: &mut DbConnInner) {
     let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid));
     let secret_uuids = secrets.select(sm_secrets::uuid);
     let project_uuids = sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid)).select(sm_projects::uuid);
-    let remove = |result: QueryResult<usize>| {
+    let mut is_complete = true;
+    let mut remove = |result: QueryResult<usize>| {
+        is_complete &= result.is_ok();
         or_log(result, "Removing the data of an organization");
     };
-    // First, so that nothing new is written for it from here on
-    remove(diesel::delete(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid))).execute(conn));
+    // First off, so that nothing new is written for it from here on
+    remove(
+        diesel::update(sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid)))
+            .set(sm_organizations::enabled.eq(false))
+            .execute(conn),
+    );
     remove(
         diesel::delete(sm_access_tokens::table.filter(sm_access_tokens::service_account_uuid.eq_any(account_uuids)))
             .execute(conn),
@@ -2679,6 +2730,11 @@ fn delete_organization_data(org_uuid: &OrganizationId, conn: &mut DbConnInner) {
         .execute(conn),
     );
     remove(diesel::delete(sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid))).execute(conn));
+    // The decision last: data which could not be removed stays off, also if the organization stays
+    if is_complete {
+        let row = sm_organizations::table.filter(sm_organizations::org_uuid.eq(org_uuid));
+        or_log(diesel::delete(row).execute(conn), "Removing the switch of an organization");
+    }
 }
 
 #[cfg(all(test, sqlite))]
@@ -2822,8 +2878,16 @@ mod tests {
             .collect();
         assert_eq!(on, ["all", "machine", "project", "secret"]);
         // The stored time can be read
-        let times = sm_organizations::table.select(sm_organizations::enabled_at).load::<NaiveDateTime>(&mut conn);
+        let times = sm_organizations::table.select(sm_organizations::changed_at).load::<NaiveDateTime>(&mut conn);
         assert_eq!(times.unwrap().len(), 4);
+        // On, and by nobody
+        let by_migration: i64 = sm_organizations::table
+            .filter(sm_organizations::enabled.eq(true))
+            .filter(sm_organizations::changed_by_member_uuid.is_null())
+            .count()
+            .get_result(&mut conn)
+            .unwrap();
+        assert_eq!(by_migration, 4);
         conn.batch_execute(include_str!(
             "../../../migrations/sqlite/2027-01-01-120000_add_secrets_manager_person_access/down.sql"
         ))
@@ -2869,6 +2933,9 @@ mod tests {
             .await;
             assert!(!SmSwitch::is_on(&gone, &conn).await);
             assert_eq!(rows("sm_organizations").await, 2);
+            // The sweep doesn't care about the switch
+            SmSwitch::test_set(&kept, false, &conn).await;
+            SmSwitch::test_set(&gone, false, &conn).await;
 
             sm_repair_at_start(&conn).await;
             for table in ["sm_organizations", "sm_projects", "sm_secrets", "sm_service_accounts"] {
@@ -2877,7 +2944,7 @@ mod tests {
             for table in ["sm_user_access_policies", "sm_group_access_policies"] {
                 assert_eq!(rows(table).await, 0, "{table}");
             }
-            assert!(SmSwitch::is_on(&kept, &conn).await);
+            assert_eq!(decision(&kept, &conn).await, Some((false, None)));
         });
     }
 
@@ -3199,10 +3266,11 @@ mod tests {
                 assert_eq!(events.len(), 1);
             }
 
-            // The cleanup of the official delete also works while it is off
+            // The cleanup of the official delete also works while it is off, and removes that decision too
             SmSwitch::test_set(&other, false, &conn).await;
             Organization::find_by_uuid(&other, &conn).await.unwrap().delete(&conn).await.unwrap();
             assert_eq!(all_ids(&conn).await.len(), 0);
+            assert_eq!(switched().await, Vec::<OrganizationId>::new());
         });
     }
 
@@ -3910,6 +3978,157 @@ mod tests {
     /// A test which only ever saw one side hasn't tested the other one.
     fn assert_both(outcomes: [u64; 2], what: &str) {
         assert!(outcomes.iter().all(|count| *count > 0), "The race never happened, {what}: {outcomes:?}");
+    }
+
+    /// The stored decision: on or off, and by which membership.
+    async fn decision(org_uuid: &OrganizationId, conn: &DbConn) -> Option<(bool, Option<MembershipId>)> {
+        conn.run(move |conn| {
+            sm_organizations::table
+                .filter(sm_organizations::org_uuid.eq(org_uuid))
+                .select((sm_organizations::enabled, sm_organizations::changed_by_member_uuid))
+                .first(conn)
+                .optional()
+                .unwrap()
+        })
+        .await
+    }
+
+    #[test]
+    fn the_start_switches_on_what_is_used_and_nothing_was_decided_about() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut orgs = Vec::new();
+            for name in ["project", "trashed", "machine", "empty", "switched off"] {
+                let organization = Organization::new(name.into(), "billing@example.com", None, None);
+                organization.save(&conn).await.unwrap();
+                orgs.push(organization.uuid);
+            }
+            let [with_project, with_trashed, with_machine, empty, off] = orgs.try_into().unwrap();
+            // As after the released image, which knows no switch
+            project(&with_project, &conn).await;
+            let mut trashed = SmSecret::new(with_trashed.clone(), None, "2.k".into(), "2.v".into(), "2.n".into());
+            trashed.deleted_at = Some(Utc::now().naive_utc());
+            assert_eq!(trashed.insert(SmActor::Unchecked, None, &conn).await.unwrap(), SmUpdate::Done);
+            let account = SmServiceAccount::new(with_machine.clone(), "2.name".into());
+            assert!(account.insert(SmActor::Unchecked, &[], &conn).await.unwrap());
+            project(&off, &conn).await;
+            SmSwitch::test_set(&off, false, &conn).await;
+
+            sm_repair_at_start(&conn).await;
+            for org_uuid in [&with_project, &with_trashed, &with_machine] {
+                assert_eq!(decision(org_uuid, &conn).await, Some((true, None)));
+                assert!(SmSwitch::is_on(org_uuid, &conn).await);
+            }
+            assert_eq!(decision(&empty, &conn).await, None);
+            assert!(!SmSwitch::is_on(&empty, &conn).await);
+            assert_eq!(decision(&off, &conn).await, Some((false, None)));
+            assert!(!SmSwitch::is_on(&off, &conn).await);
+        });
+    }
+
+    #[test]
+    fn every_decision_is_stored_and_only_a_change_has_an_event() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let organization = Organization::new("new".into(), "billing@example.com", None, None);
+            organization.save(&conn).await.unwrap();
+            let org_uuid = organization.uuid;
+            let (owner, owner_member) = user_of(&org_uuid, &conn).await;
+            let uuid = owner_member.clone();
+            conn.run(move |c| {
+                diesel::update(users_organizations::table.filter(users_organizations::uuid.eq(uuid)))
+                    .set(users_organizations::atype.eq(MembershipType::Owner as i32))
+                    .execute(c)
+                    .unwrap()
+            })
+            .await;
+            let set = async |enabled: bool| {
+                let mut event = Event::new(EventType::SecretsManagerSwitched as i32, None);
+                event.org_uuid = Some(org_uuid.clone());
+                let switched = SmSwitch::set(&owner, &org_uuid, enabled, Some(event), &conn).await.unwrap();
+                (matches!(switched, SmSwitched::Done(_)), Event::count_by_org(&org_uuid, &conn).await)
+            };
+            let by_owner = |enabled: bool| Some((enabled, Some(owner_member.clone())));
+
+            assert_eq!(decision(&org_uuid, &conn).await, None);
+            assert_eq!(set(false).await, (false, 0));
+            assert_eq!(decision(&org_uuid, &conn).await, by_owner(false));
+            assert_eq!(set(false).await, (false, 0));
+            assert_eq!(set(true).await, (true, 1));
+            assert_eq!(decision(&org_uuid, &conn).await, by_owner(true));
+            assert_eq!(set(true).await, (false, 1));
+            assert_eq!(set(false).await, (true, 2));
+            assert_eq!(decision(&org_uuid, &conn).await, by_owner(false));
+            // A new value for one which was stored stays that way at the next start
+            project(&org_uuid, &conn).await;
+            sm_repair_at_start(&conn).await;
+            assert_eq!(decision(&org_uuid, &conn).await, by_owner(false));
+        });
+    }
+
+    /// A read while an Owner switches off: it finishes, with its event before that of the switch, or hands out nothing and
+    /// has no event.
+    #[test]
+    fn a_read_during_a_switch_off_has_its_event_first_or_gets_nothing() {
+        test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |_| {
+            let db = test_db::TestDb::on_disk();
+            let (conn, other_conn) = (Arc::new(db.conn()), Arc::new(db.conn()));
+            let own = org("own", &conn).await;
+            let project = project(&own, &conn).await;
+            let stored = secret(&own, Some(&project), &conn).await;
+            let (_, machine) = machine(&own, &[(&project, false)], &conn).await;
+            let (owner, owner_member) = user_of(&own, &conn).await;
+            conn.run(move |c| {
+                diesel::update(users_organizations::table.filter(users_organizations::uuid.eq(owner_member)))
+                    .set(users_organizations::atype.eq(MembershipType::Owner as i32))
+                    .execute(c)
+                    .unwrap()
+            })
+            .await;
+
+            let (read_type, switch_type) =
+                (EventType::SecretRetrieved as i32, EventType::SecretsManagerSwitched as i32);
+            let mut outcomes = [0; 2];
+            for round in 0..ROUNDS {
+                SmSwitch::test_set(&own, true, &conn).await;
+                conn.run(|c| diesel::delete(event::table).execute(c)).await.unwrap();
+                let (reader_conn, switcher_conn) = (Arc::clone(&conn), Arc::clone(&other_conn));
+                let (reader, uuid, org_uuid) = (machine.clone(), stored.uuid.clone(), own.clone());
+                let reading = async move {
+                    let event_of = |secret: &SmSecret| {
+                        let mut event = Event::new(EventType::SecretRetrieved as i32, None);
+                        event.org_uuid = Some(secret.org_uuid.clone());
+                        Some(event)
+                    };
+                    SmSecretRead::load(&reader, &uuid, false, event_of, &reader_conn).await.unwrap().is_some()
+                };
+                let owner = owner.clone();
+                let switching = async move {
+                    let mut event = Event::new(EventType::SecretsManagerSwitched as i32, None);
+                    event.org_uuid = Some(org_uuid.clone());
+                    SmSwitch::set(&owner, &org_uuid, false, Some(event), &switcher_conn).await.unwrap()
+                };
+                let (is_read, switched) = race(round, reading, switching);
+
+                assert!(matches!(switched, SmSwitched::Done(_)));
+                let events: Vec<i32> = conn
+                    .run(|c| {
+                        event::table
+                            .order(diesel::dsl::sql::<diesel::sql_types::BigInt>("rowid"))
+                            .select(event::event_type)
+                            .load(c)
+                            .unwrap()
+                    })
+                    .await;
+                if is_read {
+                    assert_eq!(events, [read_type, switch_type], "round {round}");
+                } else {
+                    assert_eq!(events, [switch_type], "round {round}");
+                }
+                outcomes[usize::from(is_read)] += 1;
+            }
+            assert_both(outcomes, "read");
+        });
     }
 
     async fn admin_of(org_uuid: &OrganizationId, conn: &DbConn) -> SmPrincipal {

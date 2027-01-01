@@ -422,7 +422,9 @@ table! {
 table! {
     sm_organizations (org_uuid) {
         org_uuid -> Text,
-        enabled_at -> Timestamp,
+        enabled -> Bool,
+        changed_at -> Timestamp,
+        changed_by_member_uuid -> Nullable<Text>,
     }
 }
 

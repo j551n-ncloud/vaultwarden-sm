@@ -38,13 +38,20 @@ There is no server setting for it.
 To switch it on with `vwsm`, run `vwsm admin enable <org>`.
 To switch it off with `vwsm`, run `vwsm admin disable <org>`.
 
+CAUTION: The released image of this fork does not know the switch.
+On that image, the Secrets Manager is on for every organization, also for one that an Owner switched off.
+Before you go back to that image, revoke the access tokens of each organization that is off.
+To do this, switch the organization on, revoke the tokens, and switch it off again.
+
 CAUTION: When it is off, the machine accounts of the organization cannot sign in or read secrets.
 
 While it is off, all other paths of the Secrets Manager answer 404 for the organization.
 The server deletes nothing.
 All data is available again after an Owner switches it on.
 
-An update needs no step: the server switches it on for each organization that already has a project, secret or machine account.
+An update needs no step.
+At each start, the server switches it on for an organization that has a project, secret or machine account.
+This applies only while no Owner made a decision for that organization.
 
 ## Versions
 

@@ -13,7 +13,7 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, CustomPermission, Event, EventType, Membership, MembershipId,
             MembershipType, OrganizationId, Send, SendId, SmPrincipal, SmProjectId, SmSecretId, SmServiceAccountId,
-            SmSubject, UserId, save_sm_event,
+            SmSubject, UserId,
         },
     },
     error::MapResult,
@@ -463,6 +463,9 @@ pub enum SmEventTarget<'a> {
 
 /// Logs who did what to a secret, project or machine account. Only ids are logged, never names or values: the server
 /// has those encrypted only, but they don't belong here either way.
+///
+/// For what was done already, so it is written also if the organization was switched off since then. A read has its event
+/// in its own transaction instead, see `SmSecretRead::load`.
 pub async fn log_sm_event(
     event_type: EventType,
     target: SmEventTarget<'_>,
@@ -470,21 +473,8 @@ pub async fn log_sm_event(
     headers: &SmHeaders,
     conn: &DbConn,
 ) {
-    try_log_sm_event(event_type, target, org_id, headers, conn).await.unwrap_or_default();
-}
-
-/// The same, for what must not happen without its event. Without an event log there is nothing which can fail.
-/// Returns `false`, with nothing saved, if the organization is off by now.
-pub async fn try_log_sm_event(
-    event_type: EventType,
-    target: SmEventTarget<'_>,
-    org_id: &OrganizationId,
-    headers: &SmHeaders,
-    conn: &DbConn,
-) -> ApiResult<bool> {
-    match sm_event(event_type, target, org_id, headers) {
-        Some(event) => save_sm_event(&event, org_id, conn).await,
-        None => Ok(true),
+    if let Some(event) = sm_event(event_type, target, org_id, headers) {
+        event.save(conn).await.unwrap_or_default();
     }
 }
 
@@ -612,6 +602,7 @@ mod tests {
                 (EventType::ProjectAccessChanged, None),
                 (EventType::SecretRetrieved, None),
                 (EventType::ServiceAccountTokenRevoked, None),
+                (EventType::SecretsManagerSwitched, None),
                 // A machine account changed an entry together with a secret
                 (EventType::CipherUpdated, Some(cipher.clone())),
             ] {
@@ -624,6 +615,8 @@ mod tests {
                 event.save(&conn).await.unwrap();
                 types.push(event_type as i32);
             }
+            // The ordinary log shows them to Owners and Admins also while the organization is off
+            SmSwitch::test_set(&org, false, &conn).await;
             let range = || EventRange {
                 start: "2000-01-01T00:00:00Z".into(),
                 end: "2100-01-01T00:00:00Z".into(),
