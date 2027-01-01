@@ -758,7 +758,7 @@ impl<'a> SmActor<'a> {
         }
     }
 
-    /// Loaded once for all the secrets of one organization which a bulk write changes, within its transaction.
+    /// Loaded once for all the secrets of one organization which a bulk request is about, within its transaction.
     fn rights_in(self, org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<SmRights<'a>> {
         Ok(match self {
             Self::Of(principal @ SmPrincipal::User(user_uuid)) => {
@@ -800,8 +800,8 @@ impl<'a> SmActor<'a> {
     }
 }
 
-/// What the actor of a bulk write may write in one organization, see [`SmActor::rights_in`].
-#[allow(variant_size_differences, reason = "one per bulk write and organization")]
+/// What the actor of a bulk request may do in one organization, see [`SmActor::rights_in`].
+#[allow(variant_size_differences, reason = "one per bulk request and organization")]
 enum SmRights<'a> {
     Everything,
     /// The levels of a member, see [`member_levels`]
@@ -1802,10 +1802,7 @@ pub struct SmSecretRead {
 }
 
 impl SmSecretRead {
-    /// `None` also without read access, which there is none of while the organization is off. Not in the trash.
-    ///
-    /// The event of `event_of` is saved in the same transaction, which first keeps everybody else from writing. So
-    /// nothing is handed out without its event, and nothing after the organization was switched off.
+    /// [`Self::load_all`] for one secret.
     pub async fn load(
         principal: &SmPrincipal,
         uuid: &SmSecretId,
@@ -1813,67 +1810,98 @@ impl SmSecretRead {
         event_of: impl Fn(&SmSecret) -> Option<Event> + Send,
         conn: &DbConn,
     ) -> ApiResult<Option<Self>> {
+        let read = Self::load_all(principal, &[uuid], with_versions, event_of, conn).await?;
+        Ok(read.and_then(|mut read| read.pop()))
+    }
+
+    /// Several secrets, in the order asked for. `None` if even one of them isn't there or may not be read, which nobody
+    /// can while its organization is off. Not in the trash.
+    ///
+    /// The events of `event_of` are saved in the same transaction, which first keeps everybody else from writing. So
+    /// nothing is handed out without its event, and nothing after an organization was switched off.
+    pub async fn load_all(
+        principal: &SmPrincipal,
+        uuids: &[&SmSecretId],
+        with_versions: bool,
+        event_of: impl Fn(&SmSecret) -> Option<Event> + Send,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Vec<Self>>> {
+        if uuids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let is_logged = CONFIG.org_events_enabled();
         let mut is_event_failed = false;
         let mut is_locked = false;
         let (failed, locked) = (&mut is_event_failed, &mut is_locked);
         let read = conn
             .run(move |conn| {
-                let mut read_in = |conn: &mut DbConnInner| -> QueryResult<Option<Self>> {
+                let mut read_in = |conn: &mut DbConnInner| -> QueryResult<Option<Vec<Self>>> {
                     *failed = false;
                     *locked = true;
-                    let secret: Option<SmSecret> = sm_secrets::table
-                        .filter(sm_secrets::uuid.eq(uuid))
-                        .filter(sm_secrets::deleted_at.is_null())
-                        .first(conn)
-                        .optional()?;
-                    // The database may ignore trailing spaces
-                    let Some(secret) = secret.filter(|secret| secret.uuid == *uuid) else {
-                        return Ok(None);
-                    };
-                    let rights = SmActor::Of(principal).rights_in(&secret.org_uuid, conn)?;
-                    let access = rights.access_to_secret(&secret, conn)?;
-                    if !access.read {
-                        return Ok(None);
+                    // What a person may do is loaded once for each organization
+                    let mut rights_of = HashMap::new();
+                    let mut reads = Vec::with_capacity(uuids.len());
+                    for &uuid in uuids {
+                        let secret: Option<SmSecret> = sm_secrets::table
+                            .filter(sm_secrets::uuid.eq(uuid))
+                            .filter(sm_secrets::deleted_at.is_null())
+                            .first(conn)
+                            .optional()?;
+                        // The database may ignore trailing spaces
+                        let Some(secret) = secret.filter(|secret| secret.uuid == *uuid) else {
+                            return Ok(None);
+                        };
+                        let rights = match rights_of.entry(secret.org_uuid.clone()) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                entry.insert(SmActor::Of(principal).rights_in(&secret.org_uuid, conn)?)
+                            }
+                        };
+                        let access = rights.access_to_secret(&secret, conn)?;
+                        if !access.read {
+                            return Ok(None);
+                        }
+                        let versions = if with_versions {
+                            sm_secret_versions::table
+                                .filter(sm_secret_versions::secret_uuid.eq(uuid))
+                                .order(sm_secret_versions::version_date.desc())
+                                .load(conn)?
+                        } else {
+                            Vec::new()
+                        };
+                        reads.push(Self {
+                            access,
+                            view: SmSecretView::load_in(principal, &secret, conn)?,
+                            is_admin: rights.is_admin(),
+                            versions,
+                            secret,
+                        });
                     }
-                    let versions = if with_versions {
-                        sm_secret_versions::table
-                            .filter(sm_secret_versions::secret_uuid.eq(uuid))
-                            .order(sm_secret_versions::version_date.desc())
-                            .load(conn)?
-                    } else {
-                        Vec::new()
-                    };
-                    let read = Self {
-                        access,
-                        view: SmSecretView::load_in(principal, &secret, conn)?,
-                        is_admin: rights.is_admin(),
-                        versions,
-                        secret,
-                    };
-                    if let Some(event) = event_of(&read.secret) {
+                    // Only now that all of them are allowed
+                    for event in reads.iter().filter_map(|read| event_of(&read.secret)) {
                         diesel::insert_into(event::table)
                             .values(&event)
                             .execute(conn)
                             .inspect_err(|_| *failed = true)?;
                     }
-                    Ok(Some(read))
+                    Ok(Some(reads))
                 };
                 // Without an event nothing is written, so nothing is locked
                 if !is_logged {
                     return sm_read(conn, read_in).map_err(SmTxError::Db);
                 }
-                // The event makes this a write of the organization, which never changes for a secret
-                let org_uuid: Option<OrganizationId> = sm_secrets::table
-                    .filter(sm_secrets::uuid.eq(uuid))
+                // The events make this a write of the organizations, which never change for a secret
+                let org_uuids: Vec<OrganizationId> = sm_secrets::table
+                    .filter(sm_secrets::uuid.eq_any(uuids.iter().copied()))
                     .select(sm_secrets::org_uuid)
-                    .first(conn)
-                    .optional()
+                    .distinct()
+                    .load(conn)
                     .map_err(SmTxError::Db)?;
-                let Some(org_uuid) = org_uuid else {
+                if org_uuids.is_empty() {
                     return Ok(None);
-                };
-                sm_write(conn, &[&org_uuid], |conn, _| read_in(conn)).map(Option::flatten)
+                }
+                let orgs: Vec<&OrganizationId> = org_uuids.iter().collect();
+                sm_write(conn, &orgs, |conn, _| read_in(conn)).map(Option::flatten)
             })
             .await;
         match read {
