@@ -1,21 +1,26 @@
 -- All tables of the Secrets Manager. Each statement can run again, so a migration which stopped halfway can go on.
 --
 -- No foreign key goes to a table of the official project. A column which holds an id of an official table still gets the
--- character set and collation of that column: MySQL can't join two columns with different collations. The official tables
--- declare none, so they have the default of the day they were made. We read them and build those statements with them.
-SET @sm_org = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', collation_name)
+-- character set of that column, with its binary collation. The official tables declare none, so they have the default of
+-- the day they were made, and two of them can differ. A binary collation wins over theirs in a comparison, so that our
+-- column can be joined with each of them, and it compares ids byte for byte. We read the character sets and build those
+-- statements with them.
+SET @sm_org = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', character_set_name, '_bin')
     FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'organizations' AND column_name = 'uuid');
-SET @sm_member = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', collation_name)
+SET @sm_member = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', character_set_name, '_bin')
     FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users_organizations' AND column_name = 'uuid');
-SET @sm_group = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', collation_name)
+SET @sm_group = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', character_set_name, '_bin')
     FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'groups' AND column_name = 'uuid');
-SET @sm_cipher = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', collation_name)
+SET @sm_cipher = (SELECT CONCAT('CHARACTER SET ', character_set_name, ' COLLATE ', character_set_name, '_bin')
     FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'ciphers' AND column_name = 'uuid');
 
--- The Secrets Manager is on for an organization with a row here, and off without one
+-- What was decided for an organization about the Secrets Manager: on or off, when, and by which membership (NULL for the
+-- start of the server). Without a row nothing was decided yet, and it is off.
 SET @sm_sql = CONCAT('CREATE TABLE IF NOT EXISTS sm_organizations (
-    org_uuid   VARCHAR(40) ', @sm_org, ' NOT NULL,
-    enabled_at DATETIME(6) NOT NULL,
+    org_uuid               VARCHAR(40) ', @sm_org, ' NOT NULL,
+    enabled                BOOLEAN NOT NULL,
+    changed_at             DATETIME(6) NOT NULL,
+    changed_by_member_uuid CHAR(36) ', @sm_member, ',
     PRIMARY KEY (org_uuid)
 )');
 PREPARE sm_statement FROM @sm_sql;
@@ -72,6 +77,19 @@ SET @sm_sql = CONCAT('CREATE TABLE IF NOT EXISTS sm_secret_links (
     PRIMARY KEY (secret_uuid),
     FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE,
     KEY sm_secret_links_cipher_uuid (cipher_uuid)
+)');
+PREPARE sm_statement FROM @sm_sql;
+EXECUTE sm_statement;
+DEALLOCATE PREPARE sm_statement;
+
+-- The membership which each connection to a personal entry was made for, NULL if it never counts. The released image of
+-- this fork rewrites connections without `owner_member_uuid` and does not know this table.
+SET @sm_sql = CONCAT('CREATE TABLE IF NOT EXISTS sm_personal_links (
+    secret_uuid CHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    cipher_uuid CHAR(36) ', @sm_cipher, ' NOT NULL,
+    member_uuid CHAR(36) ', @sm_member, ',
+    PRIMARY KEY (secret_uuid),
+    FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE
 )');
 PREPARE sm_statement FROM @sm_sql;
 EXECUTE sm_statement;

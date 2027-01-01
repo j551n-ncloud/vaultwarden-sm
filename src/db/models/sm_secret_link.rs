@@ -27,7 +27,8 @@ use crate::{
 use super::{
     CipherId, Membership, MembershipId, OrganizationId, UserId,
     cipher::is_blob_value,
-    secrets_manager::{SmEditor, SmProjectId, SmSecretId, SmServiceAccountId, SmUpdate, has_tables, or_log},
+    secrets_manager::{SmEditor, SmProjectId, SmSecretId, SmServiceAccountId, SmUpdate, or_log},
+    sm_db::{sm_is_sqlite, sm_lock_cipher, sm_next_statement_read_committed},
 };
 
 const LOGIN: i32 = 1;
@@ -172,6 +173,7 @@ pub struct SmLinkRequest {
 }
 
 /// The new value of a secret for its vault entry too, encrypted with the key of that entry.
+#[derive(Clone)]
 pub struct SmVaultPassword {
     pub password: String,
     /// Of the cipher the machine account has seen
@@ -210,10 +212,13 @@ fn is_key(key: &str, name: &str) -> bool {
 }
 
 /// In milliseconds, since clients send it back like that. The clients get the start of 1970 for one that isn't valid.
+/// A year which MySQL can't store counts as no date, on every database.
 fn password_date(login: &JsonMap) -> Option<NaiveDateTime> {
     let date = get(login, "passwordRevisionDate")?.as_str()?;
-    let valid = parse_date(date).filter(|date| (1..=9999).contains(&date.year()));
-    Some(in_milliseconds(valid.unwrap_or_default()))
+    match parse_date(date) {
+        Some(date) if !(1000..=9999).contains(&date.year()) => None,
+        date => Some(in_milliseconds(date.unwrap_or_default())),
+    }
 }
 
 /// The `data` and `password_history` of a login with a new password.
@@ -281,7 +286,10 @@ impl SmLinkedCipher {
     }
 
     fn find(uuid: &CipherId, conn: &mut DbConnInner) -> Result<Option<Self>, DieselError> {
-        ciphers::table.filter(ciphers::uuid.eq(uuid)).select(Self::as_select()).first(conn).optional()
+        let found: Option<Self> =
+            ciphers::table.filter(ciphers::uuid.eq(uuid)).select(Self::as_select()).first(conn).optional()?;
+        // The database may ignore case
+        Ok(found.filter(|cipher| cipher.uuid == *uuid))
     }
 }
 
@@ -490,21 +498,22 @@ impl SmConnection {
     }
 
     /// Changes the password of the entry for a machine account, if all of this allows it right now. The caller has
-    /// checked that it may write the secret, and is in a transaction which has written before. Returns the entry if it
-    /// was changed, the caller then has to tell its users about it after the commit.
+    /// checked that it may write the secret, and is in a write transaction. Returns the entry if it was changed, the
+    /// caller then has to tell its users about it after the commit. [`SmUpdate::EntryConflict`] if the entry was saved
+    /// or deleted since it was read here: nothing of it is changed then.
     pub(super) fn change_vault(
         &self,
         secret_org: &OrganizationId,
         service_account_uuid: &SmServiceAccountId,
         change: SmVaultPassword,
         conn: &mut DbConnInner,
-    ) -> Result<Option<CipherId>, DieselError> {
+    ) -> Result<Result<Option<CipherId>, SmUpdate>, DieselError> {
         let cipher = &self.cipher;
         let vault_entry = self.status(secret_org).and_then(|status| status.vault_entry);
         if !vault_entry.is_some_and(|entry| entry.changeable)
             || !is_exact_revision(cipher.updated_at, change.last_known_revision)
         {
-            return Ok(None);
+            return Ok(Ok(None));
         }
         let allowed: Option<bool> = sm_service_accounts::table
             .filter(sm_service_accounts::uuid.eq(service_account_uuid))
@@ -513,7 +522,7 @@ impl SmConnection {
             .first(conn)
             .optional()?;
         let (Some(true), Some(login)) = (allowed, cipher.login()) else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
         // Whoever reads another secret with the same password would get the new one as well
         let writable = sm_access_policies::table
@@ -530,18 +539,31 @@ impl SmConnection {
         ))
         .get_result(conn)?;
         if is_in_other_projects {
-            return Ok(None);
+            return Ok(Ok(None));
         }
 
         let row = ciphers::table.filter(ciphers::uuid.eq(&cipher.uuid));
-        let history: Option<String> = row.select(ciphers::password_history).first(conn)?;
+        let current: Option<(NaiveDateTime, Option<String>)> =
+            row.select((ciphers::updated_at, ciphers::password_history)).first(conn).optional()?;
+        let Some((_, history)) = current.filter(|(updated_at, _)| *updated_at == cipher.updated_at) else {
+            return Ok(Err(SmUpdate::EntryConflict));
+        };
         // Later than the one before, so that saving an old copy of the entry over it is always noticed
         let password_date = in_milliseconds(later_than(password_date(&login)));
         let updated_at = later_than(Some(cipher.updated_at));
         let (data, history) = with_new_password(login, history, change.password, password_date);
-        diesel::update(row)
-            .set((ciphers::data.eq(data), ciphers::password_history.eq(history), ciphers::updated_at.eq(updated_at)))
-            .execute(conn)?;
+        let changes =
+            (ciphers::data.eq(data), ciphers::password_history.eq(history), ciphers::updated_at.eq(updated_at));
+        // The official server saves without our lock, so the write itself compares the revision once more. SQLite has
+        // one writer at a time, which is us.
+        let written = if sm_is_sqlite(conn) {
+            diesel::update(row).set(changes).execute(conn)?
+        } else {
+            diesel::update(row.filter(ciphers::updated_at.eq(cipher.updated_at))).set(changes).execute(conn)?
+        };
+        if written != 1 {
+            return Ok(Err(SmUpdate::EntryConflict));
+        }
 
         // Not the new `updated_at`: the server can't know whether both got the same value, so the web vault compares them
         SmSecretLink {
@@ -552,12 +574,12 @@ impl SmConnection {
             ..self.link.clone()
         }
         .store(conn)?;
-        Ok(Some(cipher.uuid.clone()))
+        Ok(Ok(Some(cipher.uuid.clone())))
     }
 }
 
 impl SmSecretLink {
-    /// In sync with the cipher as it is now. In a transaction which has written before, so that it stays like this.
+    /// In sync with the cipher as it is now. In a write transaction which has locked the cipher before.
     pub(super) fn new(
         secret_uuid: &SmSecretId,
         secret_org: &OrganizationId,
@@ -627,9 +649,21 @@ impl SmSecretLink {
         Ok(())
     }
 
-    /// Whether the secret has a connection, also one which doesn't count, see [`SmConnection::status`].
+    /// The entry which the secret is connected to.
+    pub(super) fn cipher_of(secret_uuid: &SmSecretId, conn: &mut DbConnInner) -> QueryResult<Option<CipherId>> {
+        sm_secret_links::table
+            .filter(sm_secret_links::secret_uuid.eq(secret_uuid))
+            .select(sm_secret_links::cipher_uuid)
+            .first(conn)
+            .optional()
+    }
+
+    /// Whether the secret has a connection, also one which doesn't count, see [`SmConnection::status`]. Not one to an
+    /// entry which is gone: no foreign key removes it, so it can be left behind.
     pub(super) fn is_stored(secret_uuid: &SmSecretId, conn: &mut DbConnInner) -> Result<bool, DieselError> {
-        select(exists(sm_secret_links::table.filter(sm_secret_links::secret_uuid.eq(secret_uuid)))).get_result(conn)
+        let links =
+            sm_secret_links::table.inner_join(ciphers::table.on(ciphers::uuid.eq(sm_secret_links::cipher_uuid)));
+        select(exists(links.filter(sm_secret_links::secret_uuid.eq(secret_uuid)))).get_result(conn)
     }
 
     /// The secrets of the organization for which [`Self::is_stored`].
@@ -639,6 +673,7 @@ impl SmSecretLink {
     ) -> Result<HashSet<SmSecretId>, DieselError> {
         let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid)).select(sm_secrets::uuid);
         let uuids: Vec<SmSecretId> = sm_secret_links::table
+            .inner_join(ciphers::table.on(ciphers::uuid.eq(sm_secret_links::cipher_uuid)))
             .filter(sm_secret_links::secret_uuid.eq_any(secrets))
             .select(sm_secret_links::secret_uuid)
             .load(conn)?;
@@ -658,17 +693,15 @@ impl SmSecretLink {
     /// on its own, so that one which fails doesn't keep the connections of the others.
     pub(super) async fn delete_all_by_ciphers(cipher_uuids: &[CipherId], conn: &DbConn) {
         conn.run(move |conn| {
-            if has_tables(conn) {
-                for cipher_uuid in cipher_uuids {
-                    let deleted =
-                        diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
-                            .execute(conn);
-                    or_log(deleted, "Disconnecting secrets from an entry");
-                    let forgotten =
-                        diesel::delete(sm_personal_links::table.filter(sm_personal_links::cipher_uuid.eq(cipher_uuid)))
-                            .execute(conn);
-                    or_log(forgotten, "Disconnecting secrets from an entry");
-                }
+            for cipher_uuid in cipher_uuids {
+                let deleted =
+                    diesel::delete(sm_secret_links::table.filter(sm_secret_links::cipher_uuid.eq(cipher_uuid)))
+                        .execute(conn);
+                or_log(deleted, "Disconnecting secrets from an entry");
+                let forgotten =
+                    diesel::delete(sm_personal_links::table.filter(sm_personal_links::cipher_uuid.eq(cipher_uuid)))
+                        .execute(conn);
+                or_log(forgotten, "Disconnecting secrets from an entry");
             }
         })
         .await;
@@ -685,11 +718,10 @@ impl SmSecretLink {
         user_uuid: &UserId,
         conn: &mut DbConnInner,
     ) {
-        if !has_tables(conn) {
-            return;
-        }
         let secrets = sm_secrets::table.filter(sm_secrets::org_uuid.eq(org_uuid)).select(sm_secrets::uuid);
         let entries = ciphers::table.filter(ciphers::user_uuid.eq(user_uuid)).select(ciphers::uuid);
+        // It asks a table of the official project, without a lock there
+        sm_next_statement_read_committed(conn);
         let deleted = diesel::delete(
             sm_secret_links::table
                 .filter(sm_secret_links::owner_member_uuid.eq(member_uuid))
@@ -729,6 +761,7 @@ impl SmSecretLink {
                 .filter(users_organizations::user_uuid.eq(&user_uuid))
                 .filter(users_organizations::org_uuid.eq(&org_uuid))
                 .select(users_organizations::uuid);
+            sm_lock_cipher(conn, &link.cipher_uuid)?;
             let record: Option<SmPersonalLink> = sm_personal_links::table
                 .filter(sm_personal_links::secret_uuid.eq(&link.secret_uuid))
                 .filter(sm_personal_links::cipher_uuid.eq(&link.cipher_uuid))
@@ -972,9 +1005,14 @@ mod tests {
             assert_eq!(read(none), None);
         }
         let start = date("1970-01-01T00:00:00Z");
-        for invalid in ["", "yesterday", "9999-12-31T23:59:59-23:59", "0000-01-01T00:00:00+23:59"] {
+        for invalid in ["", "yesterday"] {
             assert_eq!(read(json!({"passwordRevisionDate": invalid})), Some(start), "{invalid}");
         }
+        // MySQL stores the years 1000 to 9999 only
+        for outside in ["9999-12-31T23:59:59-23:59", "0000-01-01T00:00:00+23:59", "0999-12-31T23:59:59.999Z"] {
+            assert_eq!(read(json!({"passwordRevisionDate": outside})), None, "{outside}");
+        }
+        assert!(read(json!({"passwordRevisionDate": "1000-01-01T00:00:00Z"})).is_some());
         assert!(is_same_revision(date("2026-12-31T01:02:03.004999Z"), date(BASE)));
         assert!(!is_same_revision(date("2026-12-31T01:02:03.005Z"), date("2026-12-31T01:02:03.004999Z")));
 
@@ -1305,6 +1343,51 @@ mod tests {
             secret: secret.uuid,
             cipher: cipher.uuid,
         }
+    }
+
+    #[test]
+    fn an_entry_which_was_saved_since_it_was_read_is_not_overwritten() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let setup = setup(&conn).await;
+            let read = SmConnection::find_by_secret(&setup.secret, &conn).await.unwrap();
+            // A person saves the entry between the read and the write
+            let mut cipher = Cipher::find_by_uuid(&setup.cipher, &conn).await.unwrap();
+            cipher.data = login("theirs", Some(LATER));
+            cipher.save(&conn).await.unwrap();
+
+            let (org, account, revision) = (setup.org.clone(), setup.account.clone(), read.cipher.updated_at);
+            let written = conn
+                .run(move |c| {
+                    let change = SmVaultPassword {
+                        password: encrypted("machine"),
+                        last_known_revision: revision,
+                    };
+                    read.change_vault(&org, &account, change, c).unwrap()
+                })
+                .await;
+            assert_eq!(written, Err(SmUpdate::EntryConflict));
+            assert_eq!(Cipher::find_by_uuid(&setup.cipher, &conn).await.unwrap().data, cipher.data);
+        });
+    }
+
+    #[test]
+    fn a_connection_to_an_entry_which_is_gone_does_not_keep_a_secret_read_only() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let setup = setup(&conn).await;
+            let (secret, org, cipher) = (setup.secret.clone(), setup.org.clone(), setup.cipher.clone());
+            conn.run(move |c| {
+                assert!(SmSecretLink::is_stored(&secret, c).unwrap());
+                // As after a delete without our cleanup, on a database without a foreign key there
+                c.batch_execute("PRAGMA foreign_keys = OFF").unwrap();
+                diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&cipher))).execute(c).unwrap();
+                c.batch_execute("PRAGMA foreign_keys = ON").unwrap();
+                assert!(!SmSecretLink::is_stored(&secret, c).unwrap());
+                assert!(SmSecretLink::secrets_in_org(&org, c).unwrap().is_empty());
+            })
+            .await;
+        });
     }
 
     async fn org_login(org: &OrganizationId, conn: &DbConn) -> Cipher {

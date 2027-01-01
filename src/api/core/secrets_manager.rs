@@ -2,7 +2,7 @@
 //!
 //! Each organization switches it on for itself, with the only two paths which are ours alone and answer while it is off.
 //! All others answer 404 for such an organization, like for one which doesn't exist.
-//! Not supported yet: importing and exporting, and other databases than SQLite.
+//! Not supported yet: importing and exporting.
 //!
 //! Ref: <https://github.com/bitwarden/server/tree/main/src/Api/SecretsManager/Controllers>
 
@@ -11,14 +11,8 @@ use std::{
     hash::Hash,
 };
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
-use rocket::{
-    Data, Request, Route,
-    form::FromForm,
-    http::Status,
-    route::{Handler, Outcome},
-    serde::json::Json,
-};
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeDelta, Utc};
+use rocket::{Route, form::FromForm, serde::json::Json};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -36,7 +30,7 @@ use crate::{
             SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange,
             SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView, SmServiceAccount,
             SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmVaultPassword, SmWritten, User, UserId,
-            sm_groups_enabled, sm_is_supported, sm_unsupported_error,
+            sm_body_id, sm_groups_enabled,
         },
     },
     error::MapResult,
@@ -44,12 +38,7 @@ use crate::{
 };
 
 pub fn routes() -> Vec<Route> {
-    routes_with(sm_is_supported())
-}
-
-/// Without the tables every endpoint but the switch only answers why it doesn't work.
-fn routes_with(supported: bool) -> Vec<Route> {
-    let mut routes = routes![
+    routes![
         get_projects,
         post_project,
         put_project,
@@ -77,39 +66,9 @@ fn routes_with(supported: bool) -> Vec<Route> {
         get_sm_events,
         get_project_policies,
         put_project_policies,
-    ];
-    let mut switch = routes![get_switch, put_switch];
-    if !supported {
-        for route in &mut routes {
-            route.handler = Box::new(Unsupported);
-        }
-        for route in &mut switch {
-            route.handler = Box::new(NoSuchPath);
-        }
-    }
-    routes.append(&mut switch);
-    routes
-}
-
-/// Nothing can be switched on without the tables, so the switch is like a path which doesn't exist.
-#[derive(Clone)]
-struct NoSuchPath;
-
-#[rocket::async_trait]
-impl Handler for NoSuchPath {
-    async fn handle<'r>(&self, _: &'r Request<'_>, _: Data<'r>) -> Outcome<'r> {
-        Outcome::Error(Status::NotFound)
-    }
-}
-
-#[derive(Clone)]
-struct Unsupported;
-
-#[rocket::async_trait]
-impl Handler for Unsupported {
-    async fn handle<'r>(&self, request: &'r Request<'_>, _: Data<'r>) -> Outcome<'r> {
-        Outcome::from(request, sm_unsupported_error())
-    }
+        get_switch,
+        put_switch,
+    ]
 }
 
 /// Like upstream, missing and forbidden look the same.
@@ -495,6 +454,7 @@ impl<'de> Deserialize<'de> for LinkInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LinkData {
+    #[serde(deserialize_with = "sm_body_id")]
     cipher_id: CipherId,
     field: SmLinkField,
     field_name: Option<String>,
@@ -564,7 +524,9 @@ async fn check_link(
     }
     let cipher_revision = parse_date(&data.cipher_revision_date).map_res("Invalid cipherRevisionDate")?;
 
-    let Some(cipher) = Cipher::find_by_uuid(&data.cipher_id, conn).await else {
+    // The database may ignore case
+    let found = Cipher::find_by_uuid(&data.cipher_id, conn).await.filter(|cipher| cipher.uuid == data.cipher_id);
+    let Some(cipher) = found else {
         not_found!("Cipher doesn't exist")
     };
     let access = cipher.get_access_restrictions(user_id, CipherAccessScope::User, None, conn).await;
@@ -1247,6 +1209,10 @@ async fn post_access_token(
     if data.expire_at.is_some_and(|expire_at| expire_at <= Utc::now()) {
         err!("Please select an expiration date that is in the future.")
     }
+    // MySQL stores no later years
+    if data.expire_at.is_some_and(|expire_at| expire_at.year() > 9999) {
+        err!("Please select an expiration date before the year 10000.")
+    }
 
     let (token, client_secret) = SmAccessToken::new(
         account.uuid.clone(),
@@ -1306,7 +1272,9 @@ struct ProjectPoliciesData {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(bound(deserialize = "T: From<String>"))]
 struct PersonPolicyData<T> {
+    #[serde(deserialize_with = "sm_body_id")]
     granted_id: T,
     read: bool,
     write: bool,
@@ -1317,7 +1285,9 @@ struct PersonPolicyData<T> {
 /// An entry which is taken away, with the name the client showed for it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(bound(deserialize = "T: From<String>"))]
 struct RemovedPolicyData<T> {
+    #[serde(deserialize_with = "sm_body_id")]
     granted_id: T,
     expected_name: String,
 }
@@ -1533,6 +1503,16 @@ mod tests {
     }
 
     #[cfg(sqlite)]
+    fn code_of<T>(result: ApiResult<T>) -> u16 {
+        result.map_or_else(|e| e.get_code(), |_| 200)
+    }
+
+    #[cfg(sqlite)]
+    fn body<T: serde::de::DeserializeOwned>(value: Value) -> Json<T> {
+        Json(serde_json::from_value(value).unwrap())
+    }
+
+    #[cfg(sqlite)]
     #[test]
     fn the_trash_tells_the_project_a_secret_returns_to() {
         test_db::run(async |db| {
@@ -1704,33 +1684,6 @@ mod tests {
         assert!(check_count(0).is_ok());
         assert!(check_count(MAX_IDS).is_ok());
         assert!(check_count(MAX_IDS + 1).is_err());
-    }
-
-    #[test]
-    fn every_endpoint_tells_when_the_database_is_not_supported_and_the_switch_is_no_path() {
-        let routes = routes_with(false);
-        assert_eq!(routes.len(), 29);
-        let requests: Vec<_> = routes.iter().map(|r| (r.method, r.uri.path().replace(['<', '>'], ""))).collect();
-        let client = rocket::local::blocking::Client::untracked(rocket_with_notify().mount("/", routes)).unwrap();
-        for (method, path) in requests {
-            let response = client.req(method, path.clone()).dispatch();
-            if path.ends_with("/secrets-manager") {
-                assert_eq!(response.status().code, 404, "{method} {path}");
-                continue;
-            }
-            assert_eq!(response.status().code, 400, "{method} {path}");
-            assert!(response.into_string().unwrap().contains("only available with a SQLite database"));
-        }
-    }
-
-    #[cfg(sqlite)]
-    fn code_of<T>(result: ApiResult<T>) -> u16 {
-        result.map_or_else(|e| e.get_code(), |_| 200)
-    }
-
-    #[cfg(sqlite)]
-    fn body<T: serde::de::DeserializeOwned>(value: Value) -> Json<T> {
-        Json(serde_json::from_value(value).unwrap())
     }
 
     /// Every route, for a person and for a machine account with a token from before.
@@ -2696,7 +2649,6 @@ mod tests {
         /// pass whatever the code does. Each test has a process of its own.
         fn support_the_secrets_manager() {
             drop(crate::db::ACTIVE_DB_TYPE.set(crate::db::DbConnType::Sqlite));
-            assert!(sm_is_supported());
         }
 
         async fn person(org: &OrganizationId, role: MembershipType, conn: &DbConn) -> Membership {

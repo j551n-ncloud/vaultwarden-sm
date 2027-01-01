@@ -64,7 +64,12 @@ The branch `secrets-manager` contains the changes. Its base is the official vers
 
 ## Limits
 
-- The Secrets Manager operates only with SQLite. With MySQL or PostgreSQL, it is off. The password vault then operates as usual.
+- The Secrets Manager operates with SQLite, MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
+- Do not use `binlog_format=STATEMENT` on MySQL or MariaDB. The Secrets Manager then cannot save changes.
+- Do not use Galera, read replicas or a connection proxy in transaction mode. These setups are not tested.
+- The database can be busy for more than 5 seconds. A change then fails, and nothing is saved. Try again.
+- You cannot move the Secrets Manager data from SQLite to a different database.
+- CAUTION: Make a backup of your database before an update. Use the backup tool of your database.
 - Only Owners and Admins of an organization manage the Secrets Manager. Other members and groups get access per project.
 - An access token contains the key of the organization. Use a separate organization for machines.
 - No independent expert has examined the security of the code.

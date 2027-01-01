@@ -1,10 +1,13 @@
 -- All tables of the Secrets Manager. Only new tables, so the official server still works. No foreign key goes to a table
 -- of the official project.
 
--- The Secrets Manager is on for an organization with a row here, and off without one
+-- What was decided for an organization about the Secrets Manager: on or off, when, and by which membership (NULL for the
+-- start of the server). Without a row nothing was decided yet, and it is off.
 CREATE TABLE IF NOT EXISTS sm_organizations (
-    org_uuid   VARCHAR(40) NOT NULL,
-    enabled_at TIMESTAMP NOT NULL,
+    org_uuid               VARCHAR(40) NOT NULL,
+    enabled                BOOLEAN NOT NULL,
+    changed_at             TIMESTAMP NOT NULL,
+    changed_by_member_uuid VARCHAR(40),
     PRIMARY KEY (org_uuid)
 );
 
@@ -46,6 +49,16 @@ CREATE TABLE IF NOT EXISTS sm_secret_links (
     secret_changed_by_service_account_uuid CHAR(36),
     secret_changed_by_member_uuid          VARCHAR(40),
     owner_member_uuid                      VARCHAR(40),
+    PRIMARY KEY (secret_uuid),
+    FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE
+);
+
+-- The membership which each connection to a personal entry was made for, NULL if it never counts. The released image of
+-- this fork rewrites connections without `owner_member_uuid` and does not know this table.
+CREATE TABLE IF NOT EXISTS sm_personal_links (
+    secret_uuid CHAR(36) NOT NULL,
+    cipher_uuid VARCHAR(40) NOT NULL,
+    member_uuid VARCHAR(40),
     PRIMARY KEY (secret_uuid),
     FOREIGN KEY (secret_uuid) REFERENCES sm_secrets (uuid) ON DELETE CASCADE
 );

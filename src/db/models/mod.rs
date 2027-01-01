@@ -13,6 +13,7 @@ mod org_policy;
 mod organization;
 mod secrets_manager;
 mod send;
+mod sm_db;
 mod sm_secret_link;
 mod sso_auth;
 mod two_factor;
@@ -50,11 +51,12 @@ pub use self::secrets_manager::{
     SmListed, SmListing, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret,
     SmSecretChange, SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView,
     SmServiceAccount, SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmWritten, sm_groups_enabled,
-    sm_is_supported, sm_repair_at_start, sm_unsupported_error,
+    sm_repair_at_start,
 };
 #[cfg(test)]
 pub use self::secrets_manager::{SmEditor, test_flag as secrets_manager_test_flag};
 pub use self::send::{Send, SendAuthType, SendFileId, SendId, SendOTP, SendType};
+pub use self::sm_db::sm_body_id;
 pub use self::sm_secret_link::{SmConnection, SmLinkField, SmLinkRequest, SmLinkStatus, SmSecretLink, SmVaultPassword};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
 pub use self::two_factor::{TwoFactor, TwoFactorType};

@@ -32,8 +32,7 @@ use crate::{
         models::{
             AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCCodeResponseError,
             OrganizationApiKey, OrganizationId, SendId, SmAccessToken, SmAccessTokenId, SmServiceAccount, SmSwitch,
-            SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId, sm_is_supported,
-            sm_unsupported_error,
+            SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -916,9 +915,6 @@ async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &Clien
 /// Logs in a machine account with one of its access tokens. The answer carries the organization key, wrapped by a key
 /// which only the holder of the token can derive.
 async fn machine_account_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
-    if !sm_is_supported() {
-        return Err(sm_unsupported_error());
-    }
     // The answer is the same for every failure, so it doesn't tell which tokens exist
     let Ok(token_id) = uuid::Uuid::parse_str(data.client_id.as_ref().unwrap()) else {
         err!("Invalid access token", format!("Malformed client_id. IP: {}.", ip.ip))
