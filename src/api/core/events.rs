@@ -456,6 +456,8 @@ pub enum SmEventTarget<'a> {
     Project(&'a SmProjectId),
     /// The entry of a member or group for a project
     ProjectAccess(&'a SmProjectId, &'a SmSubject),
+    /// Whether a member is allowed the Secrets Manager
+    Member(&'a MembershipId),
     ServiceAccount(&'a SmServiceAccountId),
     /// A vault entry which was changed together with the secret it is connected to
     VaultEntry(&'a CipherId, &'a SmSecretId),
@@ -525,6 +527,7 @@ pub fn sm_event(
                 SmSubject::Group(uuid) => event.group_uuid = Some(uuid.clone()),
             }
         }
+        SmEventTarget::Member(id) => event.org_user_uuid = Some(id.clone()),
         SmEventTarget::ServiceAccount(id) => event.service_account_uuid = Some(id.clone()),
         SmEventTarget::VaultEntry(cipher_id, id) => {
             event.cipher_uuid = Some(cipher_id.clone());

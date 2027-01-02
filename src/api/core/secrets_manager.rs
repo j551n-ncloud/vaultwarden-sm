@@ -20,17 +20,17 @@ use super::events::{SmEventTarget, log_sm_event, save_sm_event, sm_event};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
-    auth::{Headers, SmHeaders},
+    auth::{Headers, ManageUsersHeaders, SmHeaders},
     db::{
         DbConn,
         models::{
             Cipher, CipherAccessScope, CipherId, Event, EventPosition, EventType, GroupId, MembershipId,
             OrganizationId, SM_TOKEN_GONE, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor,
             SmConnection, SmGrantedAccess, SmLinkChange, SmLinkField, SmLinkRequest, SmLinkStatus, SmListed, SmListing,
-            SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret, SmSecretChange,
-            SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView, SmServiceAccount,
-            SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmVaultPassword, SmWritten, User, UserId,
-            sm_body_id, sm_groups_enabled,
+            SmMemberAccess, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret,
+            SmSecretChange, SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView,
+            SmServiceAccount, SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmVaultPassword,
+            SmWritten, User, UserId, sm_body_id, sm_groups_enabled,
         },
     },
     error::MapResult,
@@ -1476,7 +1476,31 @@ fn check_project_policies(data: ProjectPoliciesData) -> ApiResult<(SmProjectAcce
     Ok((access, expected_names))
 }
 
-fn project_policies_json(access: &SmProjectAccess) -> Json<Value> {
+/// The check box of a member, as the invite and the edit of a member in the official project get it. Only a change has
+/// an event and tells the person to sync. Call it after the membership is saved.
+pub(super) async fn set_member_access(
+    member_id: &MembershipId,
+    allowed: bool,
+    headers: &ManageUsersHeaders,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> EmptyResult {
+    let org_id = &headers.org_id;
+    let by = SmHeaders {
+        principal: SmPrincipal::User(headers.user.uuid.clone()),
+        device_type: Some(headers.device.atype),
+        ip: headers.ip,
+    };
+    let event = sm_event(EventType::MemberAccessChanged, SmEventTarget::Member(member_id), org_id, &by);
+    if let Some(user_id) = SmMemberAccess::set(member_id, org_id, allowed, event, conn).await? {
+        sync_people(HashSet::from([user_id]), conn, nt).await;
+    }
+    Ok(())
+}
+
+/// `checked` are the members whose check box is set, see [`SmMemberAccess::checked_in`]. Their entries say so, and the
+/// version of the entries doesn't depend on it.
+fn project_policies_json(access: &SmProjectAccess, checked: &HashSet<MembershipId>) -> Json<Value> {
     let mut members = Vec::new();
     let mut groups = Vec::new();
     for (subject, can_write) in &access.entries {
@@ -1485,12 +1509,17 @@ fn project_policies_json(access: &SmProjectAccess) -> Json<Value> {
             SmSubject::Group(id) => groups.push((id.to_string(), *can_write)),
         }
     }
+    let checked: HashSet<String> = checked.iter().map(ToString::to_string).collect();
     let policies = |mut entries: Vec<(String, bool)>, id_name: &str| -> Vec<Value> {
         entries.sort_unstable();
         entries.into_iter().map(|(id, write)| json!({id_name: id, "read": true, "write": write})).collect()
     };
+    let mut members = policies(members, "organizationUserId");
+    for entry in &mut members {
+        entry["allowed"] = json!(entry["organizationUserId"].as_str().is_some_and(|id| checked.contains(id)));
+    }
     Json(json!({
-        "userGrantedPolicies": policies(members, "organizationUserId"),
+        "userGrantedPolicies": members,
         "groupGrantedPolicies": policies(groups, "groupId"),
         "accessVersion": access.version(),
         "object": "ProjectGrantedPoliciesPermissionDetails",
@@ -1521,7 +1550,8 @@ async fn sync_people(user_ids: HashSet<UserId>, conn: &DbConn, nt: &Notify<'_>) 
 async fn get_project_policies(project_id: SmProjectId, headers: Headers, conn: DbConn) -> JsonResult {
     let headers = SmHeaders::from(headers);
     let project = managed_project(&project_id, &headers, &conn).await?;
-    Ok(project_policies_json(&SmProjectAccess::find(&project, &conn).await))
+    let access = SmProjectAccess::find(&project, &conn).await;
+    Ok(project_policies_json(&access, &SmMemberAccess::checked_in(&project.org_uuid, &conn).await))
 }
 
 #[put("/projects/<project_id>/granted-policies", data = "<data>")]
@@ -1553,7 +1583,7 @@ async fn put_project_policies(
     };
 
     sync_people(people, &conn, &nt).await;
-    Ok(project_policies_json(&access))
+    Ok(project_policies_json(&access, &SmMemberAccess::checked_in(&project.org_uuid, &conn).await))
 }
 
 /// Both ends are optional, like upstream: without them it is the last 30 days.
@@ -3018,6 +3048,240 @@ mod tests {
             assert!(SmServiceAccount::find_by_uuid(aid, conn).await.is_some());
         }
 
+        /// `None` without a row.
+        async fn box_of(member: &Membership, conn: &DbConn) -> Option<bool> {
+            let uuid = member.uuid.clone();
+            conn.run(move |c| {
+                use crate::db::schema::sm_member_access as a;
+                use diesel::{OptionalExtension as _, QueryDsl as _};
+                a::table.find(uuid).select(a::allowed).first(c).optional().unwrap()
+            })
+            .await
+        }
+
+        async fn check_box(member: &Membership, allowed: bool, conn: &DbConn) -> bool {
+            SmMemberAccess::set(&member.uuid, &member.org_uuid, allowed, None, conn).await.unwrap().is_some()
+        }
+
+        /// What the member list and the profile say.
+        async fn shown(member: &Membership, conn: &DbConn) -> (bool, bool) {
+            let details = member.to_json_details_for_admin(false, false, conn).await;
+            let profile = member.to_json(conn).await;
+            (details["accessSecretsManager"].as_bool().unwrap(), profile["accessSecretsManager"].as_bool().unwrap())
+        }
+
+        #[test]
+        fn a_member_who_is_not_allowed_has_nothing_of_their_entries() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let grouped = person(&org, MembershipType::Manager, &conn).await;
+                let (project, other) = (project(&org, &conn).await, project(&org, &conn).await);
+                let secret = secret(&project, &conn).await;
+                let team = group(&org, &[&grouped], &conn).await;
+                give(&project, &[(of(&member), true), (SmSubject::Group(team.uuid.clone()), true)], &conn).await;
+                give(&other, &[(of(&member), false)], &conn).await;
+                for person in [&member, &grouped] {
+                    assert_eq!(shown(person, &conn).await, (true, true));
+                    get_secret(secret.uuid.clone(), sm(person, &conn).await, db.conn()).await.unwrap();
+
+                    assert!(check_box(person, false, &conn).await);
+                    assert_eq!(shown(person, &conn).await, (false, false));
+                    assert_nothing(person, &project, &secret, db, &conn).await;
+
+                    assert!(check_box(person, true, &conn).await);
+                    assert_eq!(shown(person, &conn).await, (true, true));
+                    get_secret(secret.uuid.clone(), sm(person, &conn).await, db.conn()).await.unwrap();
+                }
+                // The entries stayed all along
+                assert_eq!(SmProjectAccess::find(&project, &conn).await.entries.len(), 2);
+            });
+        }
+
+        #[test]
+        fn allowed_without_an_entry_is_shown_in_the_member_list_only() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                assert_eq!(shown(&member, &conn).await, (true, false));
+                assert!(!principal(&member).belongs_to(&org, &conn).await);
+                // Without a row they are not allowed
+                let uuid = member.uuid.clone();
+                conn.run(move |c| {
+                    use crate::db::schema::sm_member_access as a;
+                    use diesel::QueryDsl as _;
+                    RunQueryDsl::execute(diesel::delete(a::table.find(uuid)), c).unwrap();
+                })
+                .await;
+                assert_eq!(shown(&member, &conn).await, (false, false));
+            });
+        }
+
+        #[test]
+        fn owners_and_admins_are_always_allowed() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::sm_organization(&conn).await.uuid;
+                for role in [MembershipType::Owner, MembershipType::Admin] {
+                    let member = person(&org, role, &conn).await;
+                    let before = box_of(&member, &conn).await;
+                    assert!(!check_box(&member, false, &conn).await);
+                    assert_eq!(box_of(&member, &conn).await, before);
+                    assert_eq!(shown(&member, &conn).await, (true, true));
+                }
+            });
+        }
+
+        #[test]
+        fn the_check_box_stays_while_the_organization_is_off() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                SmSwitch::test_set(&org, false, &conn).await;
+                for person in [&member, &admin] {
+                    assert_eq!(shown(person, &conn).await, (false, false));
+                }
+                // The clients send back what they were shown
+                assert!(!check_box(&member, false, &conn).await);
+                assert_eq!(box_of(&member, &conn).await, Some(true));
+                SmSwitch::test_set(&org, true, &conn).await;
+                assert_eq!(shown(&member, &conn).await, (true, false));
+            });
+        }
+
+        #[test]
+        fn a_change_of_the_check_box_is_logged_and_synced() {
+            test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+                let conn = db.conn();
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || -> Notify<'_> { rocket::State::get(&rocket).unwrap() };
+                let mut to_member = nt().listen(&member.user_uuid);
+                let set = async |allowed: bool| {
+                    let headers = headers(&admin, &conn).await;
+                    let headers = ManageUsersHeaders {
+                        host: headers.host,
+                        device: headers.device,
+                        user: headers.user,
+                        membership: Membership::find_by_uuid(&admin.uuid, &conn).await.unwrap(),
+                        membership_type: MembershipType::Admin,
+                        org_id: org.clone(),
+                        ip: headers.ip,
+                    };
+                    set_member_access(&member.uuid, allowed, &headers, &conn, &nt()).await
+                };
+                let revision = async || User::find_by_uuid(&member.user_uuid, &conn).await.unwrap().updated_at;
+                let events = async || events_of_type(&org, EventType::MemberAccessChanged, &conn).await;
+
+                let before = revision().await;
+                set(true).await.unwrap();
+                assert_eq!((events().await.len(), revision().await), (0, before));
+                assert_eq!(received(&mut to_member), Vec::<i64>::new());
+
+                set(false).await.unwrap();
+                assert!(revision().await > before);
+                assert_eq!(received(&mut to_member), vec![UpdateType::SyncVault as i64]);
+                let logged = events().await;
+                assert_eq!(logged.len(), 1);
+                assert_eq!(
+                    (&logged[0]["organizationUserId"], &logged[0]["actingUserId"], &logged[0]["projectId"]),
+                    (&json!(member.uuid), &json!(admin.user_uuid), &Value::Null)
+                );
+
+                // Without its event nothing changes
+                execute(NO_EVENTS, &conn).await;
+                refused(set(true).await, NO_LOG);
+                assert_eq!(box_of(&member, &conn).await, Some(false));
+                assert_eq!(received(&mut to_member), Vec::<i64>::new());
+            });
+        }
+
+        #[test]
+        fn the_entries_of_a_project_say_who_is_allowed() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                sm_test_flag::GROUPS_ENABLED.set(Some(true));
+                let org = test_db::sm_organization(&conn).await.uuid;
+                let admin = person(&org, MembershipType::Admin, &conn).await;
+                let member = person(&org, MembershipType::User, &conn).await;
+                let project = project(&org, &conn).await;
+                let team = group(&org, &[&member], &conn).await;
+                let rocket = rocket_with_notify();
+                let nt = || rocket::State::get(&rocket).unwrap();
+                let allowed = |json: &Value, member: &Membership| {
+                    let entries = json["userGrantedPolicies"].as_array().unwrap();
+                    entries.iter().find(|e| e["organizationUserId"] == json!(member.uuid)).unwrap()["allowed"].clone()
+                };
+                // The admin has no row, and what is sent for `allowed` is ignored
+                let uuid = admin.uuid.clone();
+                conn.run(move |c| {
+                    use crate::db::schema::sm_member_access as a;
+                    use diesel::QueryDsl as _;
+                    RunQueryDsl::execute(diesel::delete(a::table.find(uuid)), c).unwrap();
+                })
+                .await;
+                assert!(check_box(&member, false, &conn).await);
+                let body = data(json!({
+                    "userGrantedPolicyRequests": [
+                        {"grantedId": member.uuid, "read": true, "write": false, "allowed": true},
+                        {"grantedId": admin.uuid, "read": true, "write": false, "allowed": false},
+                    ],
+                    "groupGrantedPolicyRequests": [{"grantedId": team.uuid, "read": true, "write": false}],
+                }));
+                let auth = headers(&admin, &conn).await;
+                let saved = put_project_policies(project.uuid.clone(), body, auth, db.conn(), nt()).await.unwrap().0;
+                let auth = headers(&admin, &conn).await;
+                let read = get_project_policies(project.uuid.clone(), auth, db.conn()).await.unwrap().0;
+                assert_eq!(saved, read);
+                assert_eq!((allowed(&read, &member), allowed(&read, &admin)), (json!(false), json!(true)));
+                assert!(read["groupGrantedPolicies"][0].get("allowed").is_none());
+                assert_eq!(box_of(&member, &conn).await, Some(false));
+                assert!(check_box(&member, true, &conn).await);
+                let auth = headers(&admin, &conn).await;
+                let read = get_project_policies(project.uuid.clone(), auth, db.conn()).await.unwrap().0;
+                assert_eq!(allowed(&read, &member), json!(true));
+            });
+        }
+
+        #[test]
+        fn the_check_box_goes_with_its_membership() {
+            test_db::run(async |db| {
+                let conn = db.conn();
+                // Also without the foreign keys
+                execute("PRAGMA foreign_keys = OFF", &conn).await;
+                let org = test_db::sm_organization(&conn).await;
+                let member = person(&org.uuid, MembershipType::User, &conn).await;
+                let gone = person(&org.uuid, MembershipType::User, &conn).await;
+                let stays = person(&org.uuid, MembershipType::User, &conn).await;
+
+                Membership::find_by_uuid(&member.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+                assert_eq!(box_of(&member, &conn).await, None);
+
+                // As the official server removes a membership, which knows nothing of our tables
+                let uuid = gone.uuid.clone();
+                conn.run(move |c| {
+                    use crate::db::schema::users_organizations as u;
+                    use diesel::QueryDsl as _;
+                    RunQueryDsl::execute(diesel::delete(u::table.find(uuid)), c).unwrap();
+                })
+                .await;
+                assert_eq!(box_of(&gone, &conn).await, Some(true));
+                crate::db::models::sm_repair_at_start(&conn).await;
+                assert_eq!(box_of(&gone, &conn).await, None);
+                assert_eq!(box_of(&stays, &conn).await, Some(true));
+
+                org.delete(&conn).await.unwrap();
+                assert_eq!(box_of(&stays, &conn).await, None);
+            });
+        }
+
         #[test]
         fn a_member_without_an_entry_has_nothing() {
             test_db::run(async |db| {
@@ -3509,7 +3773,7 @@ mod tests {
                 assert_eq!(saved, get().await);
                 assert_eq!(
                     saved["userGrantedPolicies"],
-                    json!([{"organizationUserId": member_id, "read": true, "write": false}])
+                    json!([{"organizationUserId": member_id, "read": true, "write": false, "allowed": true}])
                 );
                 assert_eq!(saved["groupGrantedPolicies"], json!([{"groupId": team_id, "read": true, "write": true}]));
                 let lines = format!("group {team_id} 1\nuser {member_id} 0\n");
@@ -3639,8 +3903,9 @@ mod tests {
                     revision = after;
                     let expected = !entries.is_empty();
                     assert_eq!(member.to_json(&conn).await["accessSecretsManager"], expected);
+                    // The member list says whether they are allowed, not whether they have an entry
                     let details = member.to_json_details_for_admin(false, false, &conn).await;
-                    assert_eq!(details["accessSecretsManager"], expected);
+                    assert_eq!(details["accessSecretsManager"], true);
                     assert_eq!(principal(&member).belongs_to(&org, &conn).await, expected);
                 }
             });
@@ -4296,7 +4561,7 @@ mod tests {
                     DROP TABLE sm_secret_versions; DROP TABLE sm_secret_links; DROP TABLE sm_access_tokens;
                     DROP TABLE sm_access_policies; DROP TABLE sm_user_access_policies;
                     DROP TABLE sm_group_access_policies; DROP TABLE sm_secrets; DROP TABLE sm_projects;
-                    DROP TABLE sm_service_accounts;",
+                    DROP TABLE sm_service_accounts; DROP TABLE sm_member_access;",
                     &conn,
                 )
                 .await;
@@ -4382,7 +4647,7 @@ mod tests {
 
                 execute(
                     "PRAGMA foreign_keys = ON; DROP TABLE sm_user_access_policies; DROP TABLE sm_group_access_policies;
-                    DROP TABLE sm_secret_links;",
+                    DROP TABLE sm_secret_links; DROP TABLE sm_member_access;",
                     &conn,
                 )
                 .await;

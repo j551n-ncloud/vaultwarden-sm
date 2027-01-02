@@ -169,6 +169,7 @@ pub enum EventType {
     ProjectDeleted = 2203,
     ProjectAccessChanged = 2290,   // Ours: the entry of a member or group
     SecretsManagerSwitched = 2291, // Ours: on or off for the organization
+    MemberAccessChanged = 2292,    // Ours: a member was allowed the Secrets Manager, or not anymore
     // ServiceAccountUserAdded = 2300, // Not supported
     // ServiceAccountUserRemoved = 2301, // Not supported
     // ServiceAccountGroupAdded = 2302, // Not supported

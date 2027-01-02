@@ -848,7 +848,23 @@ pub mod test_db {
         member.status = 2;
         member.set_custom_permissions(&permissions.iter().copied().collect());
         member.save(conn).await.unwrap();
+        allow_secrets_manager(conn, &member).await;
         (user, member)
+    }
+
+    /// Sets the check box of the Secrets Manager, so that the entries of a member of a test count. A test about a member
+    /// who is not allowed takes it away again. Without the table, such as on a broken database, nothing happens.
+    pub async fn allow_secrets_manager(conn: &DbConn, member: &Membership) {
+        let (uuid, org_uuid) = (member.uuid.clone(), member.org_uuid.clone());
+        conn.run(move |conn| {
+            use crate::db::schema::sm_member_access as a;
+            use diesel::{ExpressionMethods, RunQueryDsl};
+            diesel::insert_into(a::table)
+                .values((a::membership_uuid.eq(uuid), a::org_uuid.eq(org_uuid), a::allowed.eq(true)))
+                .execute(conn)
+                .ok();
+        })
+        .await;
     }
 
     pub async fn custom_member(conn: &DbConn, permission: CustomPermission) -> (Organization, User, Membership) {

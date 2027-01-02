@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, SmSecretLink, SmSwitch, TwoFactor, User, UserId, secrets_manager,
+    OrgPolicy, OrgPolicyType, SmMemberAccess, SmSecretLink, SmSwitch, TwoFactor, User, UserId, secrets_manager,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -995,8 +995,8 @@ impl Membership {
             "ssoBound": false, // Not supported
             "claimedByOrganization": false, // Means not managed via the Members UI, like SSO
             "usesKeyConnector": false, // Not supported
-            // By role and status and not a setting of the member, so the clients have nothing to send back
-            "accessSecretsManager": self.can_access_secrets_manager(conn).await,
+            // The check box, not whether they have an entry. The clients send it back with an invite or edit.
+            "accessSecretsManager": SmMemberAccess::is_checked(self, conn).await,
 
             "object": "organizationUserUserDetails",
         })
@@ -1212,8 +1212,8 @@ impl Membership {
         self.atype >= MembershipType::Admin && self.has_status(MembershipStatus::Confirmed)
     }
 
-    /// Whether the clients should offer the member the Secrets Manager: to Owners and Admins, and to a member with
-    /// access to at least one project, if the organization has it on.
+    /// Whether the clients should offer the member the Secrets Manager: to Owners and Admins, and to a member who is
+    /// allowed and has access to at least one project, if the organization has it on.
     pub async fn can_access_secrets_manager(&self, conn: &DbConn) -> bool {
         SmSwitch::is_on(&self.org_uuid, conn).await
             && (self.is_secrets_manager_admin()
@@ -2082,7 +2082,8 @@ mod tests {
                 let details = member.to_json_details_for_admin(false, false, &conn).await;
                 assert_eq!(profile["useSecretsManager"], true, "{context}");
                 assert_eq!(profile["accessSecretsManager"], *expected, "{context}");
-                assert_eq!(details["accessSecretsManager"], *expected, "{context}");
+                // The member list shows the check box, which everybody of this test has set, whatever their status
+                assert_eq!(details["accessSecretsManager"], true, "{context}");
                 // The server decides the same way as what it tells the clients
                 let principal = SmPrincipal::User(member.user_uuid.clone());
                 assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");

@@ -9,7 +9,7 @@ use crate::{
     api::admin::FAKE_ADMIN_UUID,
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
-        core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, secrets_manager, two_factor},
     },
     auth::{
         AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
@@ -1185,6 +1185,7 @@ struct InviteData {
     collections: Vec<CollectionData>,
     #[serde(default)]
     permissions: HashMap<String, Value>,
+    access_secrets_manager: Option<bool>,
 }
 
 /// Whether a Custom member with Manage users may manage the members of `target_type`: only Users and Custom members.
@@ -1304,6 +1305,7 @@ async fn send_invite(
     data: Json<InviteData>,
     headers: ManageUsersHeaders,
     conn: DbConn,
+    nt: Notify<'_>,
 ) -> EmptyResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
@@ -1422,6 +1424,13 @@ async fn send_invite(
             &conn,
         )
         .await;
+
+        // Without it they are not allowed. An error leaves them so, and doesn't stop the other invites.
+        if data.access_secrets_manager == Some(true)
+            && let Err(e) = secrets_manager::set_member_access(&new_member.uuid, true, &headers, &conn, &nt).await
+        {
+            error!("Secrets Manager: an invited member was not allowed: {e:?}");
+        }
     }
 
     Ok(())
@@ -1820,6 +1829,7 @@ struct EditUserData {
     #[serde(default)]
     permissions: HashMap<String, Value>,
     default_user_collection_name: Option<String>,
+    access_secrets_manager: Option<bool>,
 }
 
 #[put("/organizations/<org_id>/users/<member_id>", data = "<data>", rank = 1)]
@@ -1829,6 +1839,7 @@ async fn edit_member(
     data: Json<EditUserData>,
     headers: ManageUsersHeaders,
     conn: DbConn,
+    nt: Notify<'_>,
 ) -> EmptyResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
@@ -1918,6 +1929,11 @@ async fn edit_member(
         &conn,
     )
     .await;
+
+    // Last, so that the member is saved also if this fails. Without the field it stays as it is.
+    if let Some(allowed) = data.access_secrets_manager {
+        secrets_manager::set_member_access(&member_to_edit.uuid, allowed, &headers, &conn, &nt).await?;
+    }
 
     Ok(())
 }
@@ -4251,7 +4267,7 @@ mod tests {
 
     #[test]
     fn requests_for_members_may_name_the_secrets_manager() {
-        // It follows from the role here, so the setting the clients send is ignored
+        // Also without it, or with null
         let settings = json!({ "type": 1, "collections": [], "groups": [], "permissions": {} });
         for value in [json!(true), json!(false), json!(null)] {
             let mut request = settings.clone();
@@ -4353,6 +4369,81 @@ mod tests {
                 ip: "127.0.0.1".parse().unwrap(),
             },
         }
+    }
+
+    /// The check box of the Secrets Manager in the body of an invite and of an edit.
+    #[cfg(sqlite)]
+    #[test]
+    fn invite_and_edit_set_who_is_allowed_the_secrets_manager() {
+        use crate::api::notifications::{WS_USERS, WebSocketUsers};
+        use crate::db::models::SmSwitch;
+        use std::sync::Arc;
+
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::sm_organization(&conn).await.uuid;
+            let owner = test_db::member(&conn, &org, MembershipType::Owner, &[]).await.1;
+            let headers = async || {
+                let mut headers = users_headers(&owner, &conn).await;
+                headers.membership_type = MembershipType::Owner;
+                headers
+            };
+            let rocket = rocket::build().manage::<Arc<WebSocketUsers>>(Arc::clone(&WS_USERS));
+            let nt = || rocket::State::get(&rocket).unwrap();
+            let is_allowed = async |member: &Membership| {
+                let member = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
+                member.to_json_details_for_admin(false, false, &conn).await["accessSecretsManager"].as_bool().unwrap()
+            };
+            let invite = async |email: &str, role: MembershipType, field: Option<Value>| {
+                let mut body = json!({"emails": [email], "type": role as i32});
+                if let Some(value) = field {
+                    body["accessSecretsManager"] = value;
+                }
+                let data = Json(serde_json::from_value(body).unwrap());
+                send_invite(org.clone(), data, headers().await, db.conn(), nt()).await.unwrap();
+                Membership::find_by_email_and_org(email, &org, &conn).await.unwrap()
+            };
+            let edit = async |member: &Membership, role: MembershipType, field: Option<Value>| {
+                let mut body = json!({"type": role as i32, "collections": [], "groups": [], "permissions": {}});
+                if let Some(value) = field {
+                    body["accessSecretsManager"] = value;
+                }
+                let data = Json(serde_json::from_value(body).unwrap());
+                edit_member(org.clone(), member.uuid.clone(), data, headers().await, db.conn(), nt()).await.unwrap();
+            };
+
+            let user = MembershipType::User;
+            let without = invite("without@example.com", user, None).await;
+            let unchecked = invite("unchecked@example.com", user, Some(json!(false))).await;
+            let checked = invite("checked@example.com", user, Some(json!(true))).await;
+            assert!(!is_allowed(&without).await && !is_allowed(&unchecked).await && is_allowed(&checked).await);
+
+            for (field, expected) in [(None, true), (Some(json!(null)), true), (Some(json!(false)), false)] {
+                edit(&checked, user, field.clone()).await;
+                assert_eq!(is_allowed(&checked).await, expected, "{field:?}");
+            }
+            edit(&checked, user, None).await;
+            assert!(!is_allowed(&checked).await);
+            edit(&checked, user, Some(json!(true))).await;
+            assert!(is_allowed(&checked).await);
+
+            // Of an Owner or Admin the value is ignored, so a demotion without it leaves no access
+            let admin = invite("admin@example.com", MembershipType::Admin, Some(json!(true))).await;
+            edit(&admin, MembershipType::Admin, Some(json!(false))).await;
+            assert!(is_allowed(&admin).await);
+            edit(&admin, user, None).await;
+            assert!(!is_allowed(&admin).await);
+            edit(&admin, MembershipType::Admin, None).await;
+            edit(&admin, user, Some(json!(true))).await;
+            assert!(is_allowed(&admin).await);
+
+            // While it is off the field changes nothing
+            SmSwitch::test_set(&org, false, &conn).await;
+            edit(&checked, user, Some(json!(false))).await;
+            let while_off = invite("off@example.com", user, Some(json!(true))).await;
+            SmSwitch::test_set(&org, true, &conn).await;
+            assert!(is_allowed(&checked).await && !is_allowed(&while_off).await);
+        });
     }
 
     #[cfg(sqlite)]

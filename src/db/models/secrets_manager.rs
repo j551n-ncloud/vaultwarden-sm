@@ -29,8 +29,9 @@ use crate::{
         DbConn, DbConnInner,
         schema::{
             ciphers, event, groups, groups_users, organizations, sm_access_policies, sm_access_tokens,
-            sm_group_access_policies, sm_organizations, sm_personal_links, sm_projects, sm_secret_links,
-            sm_secret_versions, sm_secrets, sm_service_accounts, sm_user_access_policies, users, users_organizations,
+            sm_group_access_policies, sm_member_access, sm_organizations, sm_personal_links, sm_projects,
+            sm_secret_links, sm_secret_versions, sm_secrets, sm_service_accounts, sm_user_access_policies, users,
+            users_organizations,
         },
     },
     error::MapResult,
@@ -854,8 +855,132 @@ impl SmRights<'_> {
     }
 }
 
+/// The check box "This user can access Secrets Manager" of a member who is no Owner or Admin (those always have it).
+/// Without it their entries count for nothing, see [`member_levels_in`], which every decision about a member goes
+/// through. It refers to no table of the official project, and nothing of the password manager depends on it.
+pub struct SmMemberAccess;
+
+impl SmMemberAccess {
+    /// The check box of a member as the member list shows it, whatever their status: set for Owners and Admins, and
+    /// for nobody while the organization is off. On an error it is not set, the member list never fails because of it.
+    pub async fn is_checked(member: &Membership, conn: &DbConn) -> bool {
+        conn.run(move |conn| {
+            let checked = is_on_in(&member.org_uuid, conn).and_then(|is_on| {
+                if !is_on || member.atype >= MembershipType::Admin {
+                    return Ok(is_on);
+                }
+                Self::stored(&member.uuid, &member.org_uuid, conn).map(|stored| stored == Some(true))
+            });
+            or_log(checked, "Loading whether a member is allowed")
+        })
+        .await
+    }
+
+    /// The memberships of the organization whose check box is set, Owners and Admins among them. Only for display.
+    pub async fn checked_in(org_uuid: &OrganizationId, conn: &DbConn) -> HashSet<MembershipId> {
+        conn.run(move |conn| {
+            let members: QueryResult<Vec<(MembershipId, i32)>> = users_organizations::table
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .select((users_organizations::uuid, users_organizations::atype))
+                .load(conn);
+            let allowed: QueryResult<Vec<MembershipId>> = sm_member_access::table
+                .filter(sm_member_access::org_uuid.eq(org_uuid))
+                .filter(sm_member_access::allowed.eq(true))
+                .select(sm_member_access::membership_uuid)
+                .load(conn);
+            let checked = members.and_then(|members| {
+                let allowed: HashSet<MembershipId> = allowed?.into_iter().collect();
+                Ok(members
+                    .into_iter()
+                    .filter(|(uuid, atype)| *atype >= MembershipType::Admin || allowed.contains(uuid))
+                    .map(|(uuid, _)| uuid)
+                    .collect())
+            });
+            or_log(checked, "Loading who is allowed")
+        })
+        .await
+    }
+
+    /// What is stored for a membership, `None` without a row. Within a transaction.
+    fn stored(
+        member_uuid: &MembershipId,
+        org_uuid: &OrganizationId,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<Option<bool>> {
+        sm_member_access::table
+            .filter(sm_member_access::membership_uuid.eq(member_uuid))
+            .filter(sm_member_access::org_uuid.eq(org_uuid))
+            .select(sm_member_access::allowed)
+            .first(conn)
+            .optional()
+    }
+
+    /// Sets or clears the check box, with its event: both are saved, or neither. Returns the person if it changed.
+    /// Nothing happens for an Owner or Admin, for a membership which is gone, and while the organization is off, so
+    /// that what is stored stays. Who may do this is up to the routes of the members.
+    pub async fn set(
+        member_uuid: &MembershipId,
+        org_uuid: &OrganizationId,
+        allowed: bool,
+        event: Option<Event>,
+        conn: &DbConn,
+    ) -> ApiResult<Option<UserId>> {
+        let mut is_event_failed = false;
+        let failed = &mut is_event_failed;
+        let changed = conn
+            .run(move |conn| {
+                sm_write(conn, &[org_uuid], |conn, _| {
+                    *failed = false;
+                    if !is_on_in(org_uuid, conn)? {
+                        return Ok(None);
+                    }
+                    // Before anything of ours is read or changed
+                    sm_lock_member(conn, member_uuid)?;
+                    let member: Option<(UserId, i32)> = users_organizations::table
+                        .filter(users_organizations::uuid.eq(member_uuid))
+                        .filter(users_organizations::org_uuid.eq(org_uuid))
+                        .select((users_organizations::user_uuid, users_organizations::atype))
+                        .first(conn)
+                        .optional()?;
+                    let Some((user_uuid, atype)) = member else {
+                        return Ok(None);
+                    };
+                    if atype >= MembershipType::Admin
+                        || Self::stored(member_uuid, org_uuid, conn)?.unwrap_or(false) == allowed
+                    {
+                        return Ok(None);
+                    }
+                    diesel::delete(sm_member_access::table.filter(sm_member_access::membership_uuid.eq(member_uuid)))
+                        .execute(conn)?;
+                    diesel::insert_into(sm_member_access::table)
+                        .values((
+                            sm_member_access::membership_uuid.eq(member_uuid),
+                            sm_member_access::org_uuid.eq(org_uuid),
+                            sm_member_access::allowed.eq(allowed),
+                        ))
+                        .execute(conn)?;
+                    if let Some(event) = &event
+                        && let Err(e) = diesel::insert_into(event::table).values(event).execute(conn)
+                    {
+                        *failed = true;
+                        return Err(e);
+                    }
+                    Ok(Some(user_uuid))
+                })
+            })
+            .await;
+        match changed {
+            Err(SmTxError::Db(e)) if is_event_failed => {
+                let log = format!("The event of a change of access can't be saved, so nothing is changed: {e:#?}");
+                err_code!("The event log can't be written right now. Try again.", log, 503)
+            }
+            changed => sm_result(changed, None, "Error saving whether a member is allowed"),
+        }
+    }
+}
+
 /// The projects a person has a level for as a confirmed member of the organization, and whether they may write there:
-/// the highest of their own entry and those of their groups. Entries only count while membership, group and project
+/// the highest of their own entry and those of their groups. None unless the member is allowed (see [`SmMemberAccess`]). Entries only count while membership, group and project
 /// exist and are all of that organization, so that a row which was left behind gives nothing.
 ///
 /// This is on the way of the sync of the password manager, so on an error it is none.
@@ -875,6 +1000,20 @@ fn member_levels_in(
     #[cfg(test)]
     test_flag::LEVELS_LOADED.set(test_flag::LEVELS_LOADED.get() + 1);
     if !is_on_in(org_uuid, conn)? {
+        return Ok(HashMap::new());
+    }
+    // Without the check box no entry counts, also none of a group
+    let allowed: bool = select(exists(
+        users_organizations::table
+            .inner_join(sm_member_access::table.on(sm_member_access::membership_uuid.eq(users_organizations::uuid)))
+            .filter(users_organizations::user_uuid.eq(user_uuid))
+            .filter(users_organizations::org_uuid.eq(org_uuid))
+            .filter(sm_member_access::org_uuid.eq(org_uuid))
+            .filter(sm_member_access::allowed.eq(true))
+            .select(users_organizations::uuid),
+    ))
+    .get_result(conn)?;
+    if !allowed {
         return Ok(HashMap::new());
     }
     let confirmed = MembershipStatus::Confirmed as i32;
@@ -1213,6 +1352,12 @@ fn sweep(conn: &mut DbConnInner) {
     );
     sm_next_statement_read_committed(conn);
     removed(
+        diesel::delete(sm_member_access::table.filter(sm_member_access::membership_uuid.ne_all(members())))
+            .execute(conn),
+        "Removing the check boxes of members who are gone",
+    );
+    sm_next_statement_read_committed(conn);
+    removed(
         diesel::delete(
             sm_group_access_policies::table
                 .filter(sm_group_access_policies::group_uuid.ne_all(groups::table.select(groups::uuid))),
@@ -1411,6 +1556,10 @@ pub(super) fn delete_entries_of_member(member_uuid: &MembershipId, conn: &mut Db
         diesel::delete(sm_user_access_policies::table.filter(sm_user_access_policies::member_uuid.eq(member_uuid)))
             .execute(conn);
     or_log(deleted, "Removing the access of a member");
+    sm_next_statement_read_committed(conn);
+    let deleted =
+        diesel::delete(sm_member_access::table.filter(sm_member_access::membership_uuid.eq(member_uuid))).execute(conn);
+    or_log(deleted, "Removing the check box of a member");
 }
 
 /// The same for a group.
@@ -2962,6 +3111,8 @@ fn delete_organization_data(org_uuid: &OrganizationId, conn: &mut DbConnInner) {
         .execute(conn),
     );
     sm_next_statement_read_committed(conn);
+    remove(diesel::delete(sm_member_access::table.filter(sm_member_access::org_uuid.eq(org_uuid))).execute(conn));
+    sm_next_statement_read_committed(conn);
     remove(diesel::delete(sm_projects::table.filter(sm_projects::org_uuid.eq(org_uuid))).execute(conn));
     // The decision last: data which could not be removed stays off, also if the organization stays
     if is_complete {
@@ -3003,6 +3154,7 @@ mod tests {
         membership.atype = atype as i32;
         membership.status = status as i32;
         membership.save(conn).await.unwrap();
+        test_db::allow_secrets_manager(conn, &membership).await;
         SmPrincipal::User(user.uuid)
     }
 
@@ -3068,6 +3220,47 @@ mod tests {
         read: true,
         write: false,
     };
+
+    #[test]
+    fn the_migration_allows_the_members_who_have_an_entry() {
+        use diesel::sqlite::SqliteConnection;
+        use diesel_migrations::MigrationHarness;
+
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        let all = conn.pending_migrations(crate::db::sqlite_migrations::MIGRATIONS).unwrap();
+        let (before, ours): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|m| m.name().version().to_string().as_str() < "20270102120000");
+        for migration in &before {
+            conn.run_migration(migration).unwrap();
+        }
+        // "stale" only has entries which count for nothing: of a project of another organization
+        conn.batch_execute(
+            "PRAGMA foreign_keys=OFF;
+            INSERT INTO users_organizations (uuid, user_uuid, org_uuid, access_all, akey, status, atype) VALUES
+                ('direct', 'a', 'org', 0, '', 2, 2), ('grouped', 'b', 'org', 0, '', 2, 2),
+                ('none', 'c', 'org', 0, '', 2, 2), ('stale', 'd', 'org', 0, '', 2, 2),
+                ('both', 'e', 'org', 0, '', 2, 2);
+            INSERT INTO sm_projects (uuid, org_uuid, name, created_at, updated_at)
+                VALUES ('p', 'org', '', '2027-01-01', '2027-01-01'), ('q', 'else', '', '2027-01-01', '2027-01-01');
+            INSERT INTO groups_users (groups_uuid, users_organizations_uuid)
+                VALUES ('team', 'grouped'), ('team', 'both'), ('other', 'stale');
+            INSERT INTO sm_user_access_policies VALUES ('direct', 'p', 1), ('both', 'p', 0), ('stale', 'q', 1);
+            INSERT INTO sm_group_access_policies VALUES ('team', 'p', 0), ('other', 'q', 0);",
+        )
+        .unwrap();
+        for migration in &ours {
+            conn.run_migration(migration).unwrap();
+        }
+        let rows: Vec<(String, String, bool)> =
+            sm_member_access::table.order(sm_member_access::membership_uuid).load(&mut conn).unwrap();
+        let allowed = |uuid: &str| (uuid.to_owned(), "org".to_owned(), true);
+        assert_eq!(rows, [allowed("both"), allowed("direct"), allowed("grouped")]);
+        conn.batch_execute(include_str!(
+            "../../../migrations/sqlite/2027-01-02-120000_add_secrets_manager_member_access/down.sql"
+        ))
+        .unwrap();
+        assert!(diesel::sql_query("SELECT 1 FROM sm_member_access").execute(&mut conn).is_err());
+    }
 
     #[test]
     fn the_migration_switches_on_the_organizations_which_use_it() {
