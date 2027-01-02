@@ -1507,7 +1507,8 @@ fn switch_on_what_is_used(conn: &mut DbConnInner) -> QueryResult<()> {
 /// is not brought up to date. Finds that at the start, before a request fails with an error of the database. The error is
 /// the one of the database. `Ok` also if the database can't be asked at all.
 pub async fn sm_check_schema(conn: &DbConn) -> Result<(), String> {
-    const COLUMNS: [&str; 5] = [
+    const COLUMNS: [&str; 6] = [
+        "SELECT membership_uuid, org_uuid, allowed FROM sm_member_access",
         "SELECT member_uuid, project_uuid, can_write FROM sm_user_access_policies",
         "SELECT group_uuid, project_uuid, can_write FROM sm_group_access_policies",
         "SELECT owner_member_uuid FROM sm_secret_links",
