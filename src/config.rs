@@ -864,6 +864,22 @@ make_config! {
         /// Max burst size for admin login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `admin_ratelimit_seconds`
         admin_ratelimit_max_burst:     u16, false, def, 3;
 
+        /// Seconds between machine account logins |> Number of seconds, on average, between logins of machine accounts of the Secrets Manager from the same IP address before rate limiting kicks in. Their own limit, apart from `login_ratelimit_seconds`
+        sm_login_ratelimit_seconds:    u16, false, def, 1;
+        /// Max burst size for machine account logins |> Allow a burst of requests of up to this size, while maintaining the average indicated by `sm_login_ratelimit_seconds`
+        sm_login_ratelimit_max_burst:  u16, false, def, 100;
+
+        /// Max size of a secret value |> In characters of the encrypted value, which is longer than the plain one
+        sm_max_value_length:           u32, false, def, 35_000;
+        /// Max size of a secret note |> In characters of the encrypted note
+        sm_max_note_length:            u32, false, def, 10_000;
+        /// Max size of a name |> Of a secret, project or machine account, in characters of the encrypted name
+        sm_max_name_length:            u32, false, def, 1_000;
+        /// Max secrets per organization |> Those in the trash count too
+        sm_max_secrets_per_organization: u32, false, def, 10_000;
+        /// Kept old values per secret |> Older ones are dropped when the value changes
+        sm_max_secret_versions:        u32, false, def, 10;
+
         /// Admin session lifetime |> Set the lifetime of admin sessions to this value (in minutes).
         admin_session_lifetime:        u32, true,  def, 20;
 
@@ -1429,6 +1445,23 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
 
     if cfg.unauthenticated_ratelimit_max_burst < 1 {
         err!("`UNAUTHENTICATED_RATELIMIT_MAX_BURST` must be at least 1");
+    }
+
+    if cfg.sm_login_ratelimit_seconds < 1 {
+        err!("`SM_LOGIN_RATELIMIT_SECONDS` must be at least 1 second");
+    }
+
+    for (value, name) in [
+        (u32::from(cfg.sm_login_ratelimit_max_burst), "SM_LOGIN_RATELIMIT_MAX_BURST"),
+        (cfg.sm_max_value_length, "SM_MAX_VALUE_LENGTH"),
+        (cfg.sm_max_note_length, "SM_MAX_NOTE_LENGTH"),
+        (cfg.sm_max_name_length, "SM_MAX_NAME_LENGTH"),
+        (cfg.sm_max_secrets_per_organization, "SM_MAX_SECRETS_PER_ORGANIZATION"),
+        (cfg.sm_max_secret_versions, "SM_MAX_SECRET_VERSIONS"),
+    ] {
+        if value < 1 {
+            err!(format!("`{name}` must be at least 1"));
+        }
     }
 
     if !cfg.disable_admin_token {

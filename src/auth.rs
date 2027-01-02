@@ -829,10 +829,21 @@ impl<'r> FromRequest<'r> for SmHeaders {
             err_handler!("Machine account doesn't exist")
         };
 
+        // Which token reads or writes. Its id only, never its secret, and the path has ids only.
+        info!(
+            "Machine account {} uses access token {}: {} {}. IP: {}",
+            account.uuid,
+            access_token.uuid,
+            request.method(),
+            request.uri().path(),
+            ip.ip
+        );
+
         Outcome::Success(Self {
             principal: SmPrincipal::Machine {
                 service_account_uuid: account.uuid,
                 org_uuid: account.org_uuid,
+                access_token_uuid: access_token.uuid,
             },
             device_type: None,
             ip,

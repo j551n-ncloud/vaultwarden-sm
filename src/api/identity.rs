@@ -31,9 +31,8 @@ use crate::{
         DbConn,
         models::{
             AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCCodeResponseError,
-            OrganizationApiKey, OrganizationId, SendId, SmAccessToken, SmAccessTokenId, SmServiceAccount, SsoAuth,
-            SsoUser, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId, sm_is_supported,
-            sm_unsupported_error,
+            OrganizationApiKey, OrganizationId, SendId, SmAccessToken, SmAccessTokenId, SmServiceAccount, SmSwitch,
+            SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -774,8 +773,12 @@ async fn api_key_login(
     client_header: &ClientHeaders,
 ) -> JsonResult {
     let ip = &client_header.ip;
-    // Ratelimit the login
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    // Ratelimit the login. Machine accounts have a limit of their own.
+    if data.scope.as_ref() == Some(&AuthMethod::MachineAccount.scope()) {
+        crate::ratelimit::check_limit_machine_login(&ip.ip)?;
+    } else {
+        crate::ratelimit::check_limit_login(&ip.ip)?;
+    }
 
     // Validate scope
     match data.scope.as_ref() {
@@ -916,9 +919,6 @@ async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &Clien
 /// Logs in a machine account with one of its access tokens. The answer carries the organization key, wrapped by a key
 /// which only the holder of the token can derive.
 async fn machine_account_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
-    if !sm_is_supported() {
-        return Err(sm_unsupported_error());
-    }
     // The answer is the same for every failure, so it doesn't tell which tokens exist
     let Ok(token_id) = uuid::Uuid::parse_str(data.client_id.as_ref().unwrap()) else {
         err!("Invalid access token", format!("Malformed client_id. IP: {}.", ip.ip))
@@ -927,18 +927,22 @@ async fn machine_account_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) 
     let Some(token) = SmAccessToken::find_by_uuid(&token_id, conn).await else {
         err!("Invalid access token", format!("Unknown client_id. IP: {}.", ip.ip))
     };
+    let Some(account) = SmServiceAccount::find_by_uuid(&token.service_account_uuid, conn).await else {
+        err!("Invalid access token", format!("No machine account. IP: {}. Token: {token_id}.", ip.ip))
+    };
+    // Like a client which doesn't exist, before anything about the token is said
+    if !SmSwitch::is_on(&account.org_uuid, conn).await {
+        err!("Invalid access token", format!("Unknown client_id. IP: {}.", ip.ip))
+    }
     if !token.check_client_secret(data.client_secret.as_ref().unwrap()) {
         err!("Invalid access token", format!("Incorrect client_secret. IP: {}. Token: {token_id}.", ip.ip))
     }
     if token.is_expired() {
         err!("Invalid access token", format!("Expired. IP: {}. Token: {token_id}.", ip.ip))
     }
-    let Some(account) = SmServiceAccount::find_by_uuid(&token.service_account_uuid, conn).await else {
-        err!("Invalid access token", format!("No machine account. IP: {}. Token: {token_id}.", ip.ip))
-    };
 
     let claims = SmLoginJwtClaims::new(&token, account.org_uuid);
-    info!("Machine account {} logged in successfully. IP: {}", account.uuid, ip.ip);
+    info!("Machine account {} logged in successfully. Token: {token_id}. IP: {}", account.uuid, ip.ip);
 
     Ok(Json(json!({
         "access_token": auth::encode_jwt(&claims),
@@ -1578,5 +1582,50 @@ mod tests {
         let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
         assert_eq!(rejected.get_code(), 400);
         assert!(rejected.to_string().contains("invalid_grant"));
+    }
+}
+
+#[cfg(all(test, sqlite))]
+mod sm_tests {
+    use super::*;
+    use crate::db::{ACTIVE_DB_TYPE, DbConnType, models::SmActor, test_db};
+
+    /// The answer of a machine account of an organization which is off is that for a client which doesn't exist.
+    #[test]
+    fn a_machine_account_of_an_organization_which_is_off_does_not_log_in() {
+        let folder = std::env::temp_dir().join(format!("vaultwarden-test-{}", util::get_uuid()));
+        std::fs::create_dir(&folder).unwrap();
+        test_db::run_with_env(&[("DATA_FOLDER", folder.to_str().unwrap())], async |db| {
+            auth::initialize_keys().await.unwrap();
+            assert!(ACTIVE_DB_TYPE.set(DbConnType::Sqlite).is_ok());
+            let conn = db.conn();
+            let org = test_db::sm_organization(&conn).await.uuid;
+            let account = SmServiceAccount::new(org.clone(), "2.machine".into());
+            account.insert(SmActor::Unchecked, &[], &conn).await.unwrap();
+            let text = || "2.token".to_owned();
+            let (token, secret) = SmAccessToken::new(account.uuid, text(), text(), text(), None);
+            token.insert(SmActor::Unchecked, &conn).await.unwrap();
+
+            let login = async |client_id: &str, client_secret: &str| {
+                let form = format!(
+                    "grant_type=client_credentials&scope=api.secrets&client_id={client_id}&client_secret={client_secret}"
+                );
+                let data = Form::<ConnectData>::parse(&form).unwrap();
+                let ip = ClientIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                };
+                let result = machine_account_login(data, &conn, &ip).await;
+                result.map(|_| ()).map_err(|e| (e.get_code(), e.message().to_owned()))
+            };
+            let unknown = login(&util::get_uuid(), &secret).await;
+            assert!(unknown.is_err());
+            assert_eq!(login(&token.uuid, &secret).await, Ok(()));
+            SmSwitch::test_set(&org, false, &conn).await;
+            assert_eq!(login(&token.uuid, &secret).await, unknown);
+            assert_eq!(login(&token.uuid, "wrong").await, unknown);
+            SmSwitch::test_set(&org, true, &conn).await;
+            assert_eq!(login(&token.uuid, &secret).await, Ok(()));
+        });
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

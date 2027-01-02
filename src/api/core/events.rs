@@ -13,11 +13,11 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, CustomPermission, Event, EventType, Membership, MembershipId,
             MembershipType, OrganizationId, Send, SendId, SmPrincipal, SmProjectId, SmSecretId, SmServiceAccountId,
-            UserId,
+            SmSubject, UserId,
         },
     },
     error::MapResult,
-    util::parse_date,
+    util::{format_date, parse_date},
 };
 
 /// ###############################################################################################################
@@ -59,12 +59,9 @@ async fn get_org_events(
     let events_json: Vec<Value> = if CONFIG.org_events_enabled() {
         let (start_date, end_date) = data.date_range()?;
         let before = data.continuation_token.as_deref().and_then(parse_date);
+        let admin = headers.membership.is_secrets_manager_admin();
 
-        Event::find_by_organization_uuid(&org_id, &start_date, &end_date, before, &conn)
-            .await
-            .iter()
-            .map(Event::to_json)
-            .collect()
+        events_for(Event::find_by_organization_uuid(&org_id, &start_date, &end_date, before, admin, &conn).await, admin)
     } else {
         Vec::new()
     };
@@ -90,12 +87,12 @@ async fn get_cipher_events(cipher_id: CipherId, data: EventRange, headers: Heade
     {
         let (start_date, end_date) = data.date_range()?;
         let before = data.continuation_token.as_deref().and_then(parse_date);
+        let admin = member.atype >= MembershipType::Admin;
 
-        Event::find_by_cipher_uuid(&cipher_id, &org_id, &start_date, &end_date, before, &conn)
-            .await
-            .iter()
-            .map(Event::to_json)
-            .collect()
+        events_for(
+            Event::find_by_cipher_uuid(&cipher_id, &org_id, &start_date, &end_date, before, admin, &conn).await,
+            admin,
+        )
     } else {
         Vec::new()
     };
@@ -157,12 +154,12 @@ async fn get_user_events(
     let events_json: Vec<Value> = if CONFIG.org_events_enabled() {
         let (start_date, end_date) = data.date_range()?;
         let before = data.continuation_token.as_deref().and_then(parse_date);
+        let admin = headers.membership.is_secrets_manager_admin();
 
-        Event::find_by_org_and_member(&org_id, &member_id, &start_date, &end_date, before, &conn)
-            .await
-            .iter()
-            .map(Event::to_json)
-            .collect()
+        events_for(
+            Event::find_by_org_and_member(&org_id, &member_id, &start_date, &end_date, before, admin, &conn).await,
+            admin,
+        )
     } else {
         Vec::new()
     };
@@ -172,6 +169,21 @@ async fn get_user_events(
         "object": "list",
         "continuationToken": get_continuation_token(&events_json),
     })))
+}
+
+/// The events of the Secrets Manager are only for Owners and Admins, see [`Event::without_secrets_manager`].
+fn events_for(events: Vec<Event>, admin: bool) -> Vec<Value> {
+    events
+        .into_iter()
+        .map(|event| {
+            if admin {
+                event
+            } else {
+                event.without_secrets_manager()
+            }
+        })
+        .map(|event| event.to_json())
+        .collect()
 }
 
 fn get_continuation_token(events_json: &[Value]) -> Option<&str> {
@@ -438,8 +450,12 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
 /// What a Secrets Manager event is about.
 #[derive(Clone, Copy)]
 pub enum SmEventTarget<'a> {
+    /// The organization itself, which the event always names
+    Organization,
     Secret(&'a SmSecretId),
     Project(&'a SmProjectId),
+    /// The entry of a member or group for a project
+    ProjectAccess(&'a SmProjectId, &'a SmSubject),
     ServiceAccount(&'a SmServiceAccountId),
     /// A vault entry which was changed together with the secret it is connected to
     VaultEntry(&'a CipherId, &'a SmSecretId),
@@ -447,6 +463,9 @@ pub enum SmEventTarget<'a> {
 
 /// Logs who did what to a secret, project or machine account. Only ids are logged, never names or values: the server
 /// has those encrypted only, but they don't belong here either way.
+///
+/// For what was done already, so it is written also if the organization was switched off since then. A read has its event
+/// in its own transaction instead, see `SmSecretRead::load`.
 pub async fn log_sm_event(
     event_type: EventType,
     target: SmEventTarget<'_>,
@@ -454,25 +473,58 @@ pub async fn log_sm_event(
     headers: &SmHeaders,
     conn: &DbConn,
 ) {
-    try_log_sm_event(event_type, target, org_id, headers, conn).await.unwrap_or(());
+    if let Some(event) = sm_event(event_type, target, org_id, headers) {
+        save_sm_event(&event, conn).await;
+    }
 }
 
-/// The same, for what must not happen without its event. Without an event log there is nothing which can fail.
-pub async fn try_log_sm_event(
+/// For what was done already, so a failure can't undo it. What the event would have said goes to the server log then.
+pub async fn save_sm_event(event: &Event, conn: &DbConn) {
+    if let Err(e) = event.save(conn).await {
+        error!("An event can't be saved: {}. Error: {e:?}", describe_event(event));
+    }
+}
+
+/// Everything an event of the Secrets Manager records. Ids only, it never has names or values.
+fn describe_event(event: &Event) -> String {
+    let ids = [
+        ("organization", event.org_uuid.as_ref().map(ToString::to_string)),
+        ("secret", event.secret_uuid.as_ref().map(ToString::to_string)),
+        ("project", event.project_uuid.as_ref().map(ToString::to_string)),
+        ("machine account", event.service_account_uuid.as_ref().map(ToString::to_string)),
+        ("vault entry", event.cipher_uuid.as_ref().map(ToString::to_string)),
+        ("member", event.org_user_uuid.as_ref().map(ToString::to_string)),
+        ("group", event.group_uuid.as_ref().map(ToString::to_string)),
+        ("acting user", event.act_user_uuid.as_ref().map(ToString::to_string)),
+        ("IP", event.ip_address.clone()),
+    ];
+    let ids: String = ids.into_iter().filter_map(|(name, id)| Some(format!(", {name} {}", id?))).collect();
+    format!("type {} at {}{ids}", event.event_type, format_date(&event.event_date))
+}
+
+/// The event, unless the event log is off.
+pub fn sm_event(
     event_type: EventType,
     target: SmEventTarget<'_>,
     org_id: &OrganizationId,
     headers: &SmHeaders,
-    conn: &DbConn,
-) -> EmptyResult {
+) -> Option<Event> {
     if !CONFIG.org_events_enabled() {
-        return Ok(());
+        return None;
     }
     let mut event = Event::new(event_type as i32, None);
     // A machine account can't manage machine accounts, so this never overwrites the acting one below
     match target {
+        SmEventTarget::Organization => {}
         SmEventTarget::Secret(id) => event.secret_uuid = Some(id.clone()),
         SmEventTarget::Project(id) => event.project_uuid = Some(id.clone()),
+        SmEventTarget::ProjectAccess(id, subject) => {
+            event.project_uuid = Some(id.clone());
+            match subject {
+                SmSubject::Member(uuid) => event.org_user_uuid = Some(uuid.clone()),
+                SmSubject::Group(uuid) => event.group_uuid = Some(uuid.clone()),
+            }
+        }
         SmEventTarget::ServiceAccount(id) => event.service_account_uuid = Some(id.clone()),
         SmEventTarget::VaultEntry(cipher_id, id) => {
             event.cipher_uuid = Some(cipher_id.clone());
@@ -489,7 +541,7 @@ pub async fn try_log_sm_event(
     event.org_uuid = Some(org_id.clone());
     event.device_type = headers.device_type;
     event.ip_address = Some(headers.ip.ip.to_string());
-    event.save(conn).await
+    Some(event)
 }
 
 pub async fn event_cleanup_job(pool: DbPool) {
@@ -506,5 +558,134 @@ pub async fn event_cleanup_job(pool: DbPool) {
 
     if let Err(e) = Event::clean_events(&conn).await {
         error!("Failed to cleanup the events table: {e}");
+    }
+}
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::{
+        auth::ClientIp,
+        db::{
+            models::{Device, SmSwitch, User},
+            test_db,
+        },
+    };
+
+    /// The clients can't write an event of the Secrets Manager, whether it is on or off.
+    #[test]
+    fn clients_cannot_collect_events_of_the_secrets_manager() {
+        test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+            let conn = db.conn();
+            let accepted = EventType::OrganizationClientExportedVault as i32;
+            for is_on in [false, true] {
+                let org = test_db::organization(&conn).await.uuid;
+                if is_on {
+                    SmSwitch::test_set(&org, true, &conn).await;
+                }
+                let (user, _) = test_db::member(&conn, &org, MembershipType::Owner, &[]).await;
+                // The last one is accepted, so the others are refused and not lost on the way
+                let events: Vec<_> = (EventType::SecretRetrieved as i32..EventType::SendCreatedText as i32)
+                    .chain([accepted])
+                    .map(|t| json!({"type": t, "date": "2027-01-01T00:00:00Z", "organizationId": org}))
+                    .collect();
+                let headers = Headers {
+                    host: "http://localhost".into(),
+                    device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 9),
+                    user,
+                    ip: ClientIp {
+                        ip: "127.0.0.1".parse().unwrap(),
+                    },
+                };
+                let data = Json(serde_json::from_value(Value::Array(events)).unwrap());
+                post_events_collect(data, headers, db.conn()).await.unwrap();
+                let stored: Vec<i32> = conn
+                    .run(move |c| {
+                        use crate::db::schema::event;
+                        use diesel::prelude::*;
+                        event::table.filter(event::org_uuid.eq(org)).select(event::event_type).load(c).unwrap()
+                    })
+                    .await;
+                assert_eq!(stored, [accepted], "on: {is_on}");
+            }
+        });
+    }
+
+    /// The events of the Secrets Manager are only for Owners and Admins, also through the ordinary event routes.
+    #[test]
+    fn the_ordinary_event_routes_keep_the_secrets_manager_from_others() {
+        test_db::run_with_env(&[("ORG_EVENTS_ENABLED", "true")], async |db| {
+            let conn = db.conn();
+            let org = test_db::sm_organization(&conn).await.uuid;
+            let (_, admin) = test_db::member(&conn, &org, MembershipType::Admin, &[]).await;
+            let (_, custom) =
+                test_db::member(&conn, &org, MembershipType::Custom, &[CustomPermission::AccessEventLogs]).await;
+            let cipher = CipherId::from("cipher".to_owned());
+            let mut types = Vec::new();
+            for (event_type, cipher_uuid) in [
+                (EventType::ProjectAccessChanged, None),
+                (EventType::SecretRetrieved, None),
+                (EventType::ServiceAccountTokenRevoked, None),
+                (EventType::SecretsManagerSwitched, None),
+                // A machine account changed an entry together with a secret
+                (EventType::CipherUpdated, Some(cipher.clone())),
+            ] {
+                let mut event = Event::new(event_type as i32, None);
+                event.org_uuid = Some(org.clone());
+                event.org_user_uuid = Some(custom.uuid.clone());
+                event.secret_uuid = Some(SmSecretId::from("secret".to_owned()));
+                event.cipher_uuid = cipher_uuid;
+                event.service_account_uuid = Some(SmServiceAccountId::from("account".to_owned()));
+                event.save(&conn).await.unwrap();
+                types.push(event_type as i32);
+            }
+            // The ordinary log shows them to Owners and Admins also while the organization is off
+            SmSwitch::test_set(&org, false, &conn).await;
+            let range = || EventRange {
+                start: "2000-01-01T00:00:00Z".into(),
+                end: "2100-01-01T00:00:00Z".into(),
+                continuation_token: None,
+            };
+            for (member, is_admin) in [(&admin, true), (&custom, false)] {
+                let headers = async || {
+                    let user = User::find_by_uuid(&member.user_uuid, &conn).await.unwrap();
+                    AccessEventLogsHeaders {
+                        host: "http://localhost".into(),
+                        device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 9),
+                        user,
+                        membership_type: if is_admin {
+                            MembershipType::Admin
+                        } else {
+                            MembershipType::Custom
+                        },
+                        membership: Membership::find_by_uuid(&member.uuid, &conn).await.unwrap(),
+                        ip: ClientIp {
+                            ip: "127.0.0.1".parse().unwrap(),
+                        },
+                        org_id: org.clone(),
+                    }
+                };
+                let of_org = get_org_events(org.clone(), range(), headers().await, db.conn()).await.unwrap().0;
+                let of_member = get_user_events(org.clone(), custom.uuid.clone(), range(), headers().await, db.conn())
+                    .await
+                    .unwrap()
+                    .0;
+                for list in [of_org, of_member] {
+                    let events = list["data"].as_array().unwrap();
+                    let mut listed: Vec<i64> = events.iter().map(|e| e["type"].as_i64().unwrap()).collect();
+                    listed.sort_unstable();
+                    let mut expected: Vec<i64> = if is_admin {
+                        types.iter().map(|t| i64::from(*t)).collect()
+                    } else {
+                        vec![i64::from(EventType::CipherUpdated as i32)]
+                    };
+                    expected.sort_unstable();
+                    assert_eq!(listed, expected, "{is_admin}");
+                    for name in ["secretId", "serviceAccountId"] {
+                        assert!(events.iter().all(|e| e[name].is_null() != is_admin), "{is_admin} {name}");
+                    }
+                }
+            }
+        });
     }
 }

@@ -281,12 +281,15 @@ impl Group {
         CollectionGroup::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
         GroupUser::delete_all_by_group(&self.uuid, org_uuid, conn).await?;
 
-        conn.run(move |conn| {
+        conn.run(move |conn| -> EmptyResult {
             diesel::delete(groups::table.filter(groups::uuid.eq(&self.uuid)))
                 .execute(conn)
                 .map_res("Error deleting group")
         })
-        .await
+        .await?;
+        // After the delete: a write of the Secrets Manager which holds the group locked is done by then
+        super::secrets_manager::delete_entries_of_group(&self.uuid, conn).await;
+        Ok(())
     }
 
     pub async fn update_revision(uuid: &GroupId, conn: &DbConn) {

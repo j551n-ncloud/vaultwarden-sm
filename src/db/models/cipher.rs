@@ -603,13 +603,20 @@ impl Cipher {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        self.delete_from_vault(conn).await?;
+        // Ours, and only after the entry is gone. A caller which has a transaction open does this after its commit.
+        SmSecretLink::delete_all_by_ciphers(std::slice::from_ref(&self.uuid), conn).await;
+        Ok(())
+    }
+
+    /// [`Self::delete`] without the Secrets Manager, for use in a transaction.
+    async fn delete_from_vault(&self, conn: &DbConn) -> EmptyResult {
         self.update_users_revision(conn).await;
 
         FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         Attachment::delete_all_by_cipher(&self.uuid, conn).await?;
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
-        SmSecretLink::delete_all_by_cipher(&self.uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))
@@ -631,22 +638,28 @@ impl Cipher {
     /// member's My Items collection are kept, they are only removed from the shared collections. In one transaction
     /// like there; as there, the attachment files are removed along with their items.
     pub async fn purge_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        conn.transaction(async || {
-            let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
-            for cipher in Self::find_by_org(org_uuid, conn).await {
-                if !my_items.contains_key(&cipher.uuid) {
-                    cipher.delete(conn).await?;
+        let deleted = conn
+            .transaction(async || {
+                let my_items = CollectionCipher::find_my_items_by_org(org_uuid, conn).await;
+                let mut deleted = Vec::new();
+                for cipher in Self::find_by_org(org_uuid, conn).await {
+                    if !my_items.contains_key(&cipher.uuid) {
+                        cipher.delete_from_vault(conn).await?;
+                        deleted.push(cipher.uuid);
+                    }
                 }
-            }
 
-            if !my_items.is_empty() {
-                CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
-                let members = Membership::find_by_org(org_uuid, conn).await;
-                User::try_update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await?;
-            }
-            Ok(())
-        })
-        .await
+                if !my_items.is_empty() {
+                    CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
+                    let members = Membership::find_by_org(org_uuid, conn).await;
+                    User::try_update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await?;
+                }
+                Ok(deleted)
+            })
+            .await?;
+        // Ours, outside the transaction: not even an error which ends it can reach the purge then
+        SmSecretLink::delete_all_by_ciphers(&deleted, conn).await;
+        Ok(())
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

@@ -13,6 +13,7 @@ mod org_policy;
 mod organization;
 mod secrets_manager;
 mod send;
+mod sm_db;
 mod sm_secret_link;
 mod sso_auth;
 mod two_factor;
@@ -46,11 +47,16 @@ pub use self::organization::{
     OrganizationApiKey, OrganizationId, custom_roles_enabled,
 };
 pub use self::secrets_manager::{
-    SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmGrantedAccess, SmLinkChange, SmPrincipal, SmProject,
-    SmProjectChange, SmProjectId, SmSecret, SmSecretChange, SmSecretId, SmSecretInfo, SmSecretVersion,
-    SmSecretVersionId, SmServiceAccount, SmServiceAccountId, SmUpdate, sm_is_supported, sm_unsupported_error,
+    SM_TOKEN_GONE, SmAccess, SmAccessPolicy, SmAccessToken, SmAccessTokenId, SmActor, SmGrantedAccess, SmLinkChange,
+    SmListed, SmListing, SmPrincipal, SmProject, SmProjectAccess, SmProjectChange, SmProjectId, SmSecret,
+    SmSecretChange, SmSecretId, SmSecretInfo, SmSecretRead, SmSecretVersion, SmSecretVersionId, SmSecretView,
+    SmServiceAccount, SmServiceAccountId, SmSubject, SmSwitch, SmSwitched, SmUpdate, SmWritten, sm_check_schema,
+    sm_groups_enabled, sm_repair_at_start,
 };
+#[cfg(test)]
+pub use self::secrets_manager::{SmEditor, test_flag as secrets_manager_test_flag};
 pub use self::send::{Send, SendAuthType, SendFileId, SendId, SendOTP, SendType};
+pub use self::sm_db::sm_body_id;
 pub use self::sm_secret_link::{SmConnection, SmLinkField, SmLinkRequest, SmLinkStatus, SmSecretLink, SmVaultPassword};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
 pub use self::two_factor::{TwoFactor, TwoFactorType};

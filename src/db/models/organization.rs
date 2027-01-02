@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     Cipher, CipherId, Collection, CollectionCipher, CollectionId, CollectionUser, Group, GroupId, GroupUser, KeyId,
-    OrgPolicy, OrgPolicyType, SmSecretLink, TwoFactor, User, UserId, sm_is_supported,
+    OrgPolicy, OrgPolicyType, SmSecretLink, SmSwitch, TwoFactor, User, UserId, secrets_manager,
 };
 
 /// A membership whose account recovery key still wraps the member's V1 user key: an upgrade to V2 encryption can't
@@ -403,7 +403,9 @@ impl Organization {
         }
     }
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationResponseModel.cs
-    pub fn to_json(&self) -> Value {
+    pub async fn to_json(&self, conn: &DbConn) -> Value {
+        // Our own implementation, not Bitwarden's
+        let use_secrets_manager = SmSwitch::is_on(&self.uuid, conn).await;
         json!({
             "id": self.uuid,
             "name": self.name,
@@ -421,7 +423,7 @@ impl Organization {
             "useSso": false, // Not supported
             "useKeyConnector": false, // Not supported
             "usePasswordManager": true,
-            "useSecretsManager": sm_is_supported(), // Our own implementation, not Bitwarden's
+            "useSecretsManager": use_secrets_manager,
             "selfHost": true,
             "useApi": true,
             "useDisableSMAdsForUsers": true, // Hide Secrets Manager ads
@@ -779,7 +781,7 @@ impl Organization {
         OrgPolicy::delete_all_by_organization(&self.uuid, conn).await?;
         Group::delete_all_by_organization(&self.uuid, conn).await?;
         OrganizationApiKey::delete_all_by_organization(&self.uuid, conn).await?;
-        super::secrets_manager::delete_all_by_organization(&self.uuid, conn).await?;
+        secrets_manager::delete_all_by_organization(&self.uuid, conn).await;
 
         conn.run(move |conn| {
             diesel::delete(organizations::table.filter(organizations::uuid.eq(self.uuid)))
@@ -826,6 +828,8 @@ impl Membership {
 
         // A Manager is shown with the 3 Collection permissions set, when they have the access_all permission
         let permissions = self.custom_permissions_json();
+        // Our own implementation, not Bitwarden's
+        let use_secrets_manager = SmSwitch::is_on(&self.org_uuid, conn).await;
 
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
         json!({
@@ -852,7 +856,7 @@ impl Membership {
             "useSso": false, // Not supported
             "ssoEnabled": false,
             "useKeyConnector": false,
-            "useSecretsManager": sm_is_supported(), // Our own implementation, not Bitwarden's
+            "useSecretsManager": use_secrets_manager,
             "usePasswordManager": true,
             "useCustomPermissions": true,
             "useActivateAutofillPolicy": false,
@@ -879,7 +883,7 @@ impl Membership {
             "familySponsorshipLastSyncDate": null,
             "familySponsorshipValidUntil": null,
             "familySponsorshipToDelete": null,
-            "accessSecretsManager": self.can_access_secrets_manager(),
+            "accessSecretsManager": self.can_access_secrets_manager(conn).await,
             "accessPam": false,
             // limit collection creation to managers with access_all permission to prevent issues
             "limitCollectionCreation": self.atype < MembershipType::Manager || !self.access_all,
@@ -992,7 +996,7 @@ impl Membership {
             "claimedByOrganization": false, // Means not managed via the Members UI, like SSO
             "usesKeyConnector": false, // Not supported
             // By role and status and not a setting of the member, so the clients have nothing to send back
-            "accessSecretsManager": self.can_access_secrets_manager(),
+            "accessSecretsManager": self.can_access_secrets_manager(conn).await,
 
             "object": "organizationUserUserDetails",
         })
@@ -1145,10 +1149,15 @@ impl Membership {
                         ),
                     )
                     .execute(conn)?;
-                    SmSecretLink::delete_all_to_personal_entries(&org_uuid, &user_uuid, conn)?;
                     Ok(converted)
                 })
                 .map_res("Error removing user from organization")
+                // Ours, and only after the commit: an error in it can't take the removal back. What stays behind
+                // counts for nobody, since it names a membership which is gone.
+                .inspect(|_| {
+                    SmSecretLink::delete_all_to_personal_entries(&member_uuid, &org_uuid, &user_uuid, conn);
+                    secrets_manager::delete_entries_of_member(&member_uuid, conn);
+                })
             })
             .await?;
 
@@ -1195,16 +1204,21 @@ impl Membership {
         (self.access_all || self.atype >= MembershipType::Admin) && self.has_status(MembershipStatus::Confirmed)
     }
 
-    /// The Secrets Manager is only for confirmed Owners and Admins. [`SmPrincipal::is_admin_of`] checks this too.
+    /// Confirmed Owners and Admins may do everything in the Secrets Manager. [`SmPrincipal::is_admin_of`] checks this
+    /// too.
     ///
     /// [`SmPrincipal::is_admin_of`]: super::SmPrincipal::is_admin_of
     pub fn is_secrets_manager_admin(&self) -> bool {
         self.atype >= MembershipType::Admin && self.has_status(MembershipStatus::Confirmed)
     }
 
-    /// Whether the clients should offer the member the Secrets Manager.
-    pub fn can_access_secrets_manager(&self) -> bool {
-        sm_is_supported() && self.is_secrets_manager_admin()
+    /// Whether the clients should offer the member the Secrets Manager: to Owners and Admins, and to a member with
+    /// access to at least one project, if the organization has it on.
+    pub async fn can_access_secrets_manager(&self, conn: &DbConn) -> bool {
+        SmSwitch::is_on(&self.org_uuid, conn).await
+            && (self.is_secrets_manager_admin()
+                || (self.has_status(MembershipStatus::Confirmed)
+                    && !secrets_manager::member_levels(&self.user_uuid, &self.org_uuid, conn).await.is_empty()))
     }
 
     /// Whether this member may edit every collection and the items in them in the Admin Console: every member with
@@ -2036,11 +2050,12 @@ mod tests {
     #[test]
     fn the_secrets_manager_is_offered_to_confirmed_admins_where_it_works() {
         use super::super::SmPrincipal;
-        use crate::db::{ACTIVE_DB_TYPE, DbConnType, test_db};
+        use crate::db::test_db;
 
         test_db::run(async |db| {
             let conn = db.conn();
             let org = test_db::organization(&conn).await;
+            SmSwitch::test_set(&org.uuid, true, &conn).await;
             let confirmed = MembershipStatus::Confirmed as i32;
             let mut members = Vec::new();
             for (role, status, expected) in [
@@ -2060,23 +2075,30 @@ mod tests {
                 members.push((member, expected));
             }
 
-            // Off until the type of the database is known, which is how it stays with the other databases
-            for supported in [false, true] {
-                if supported {
-                    assert!(ACTIVE_DB_TYPE.set(DbConnType::Sqlite).is_ok());
-                }
-                assert_eq!(org.to_json()["useSecretsManager"], supported);
-                for (member, expected) in &members {
-                    let context = format!("{supported} {} {}", member.atype, member.status);
-                    let profile = member.to_json(&conn).await;
-                    let details = member.to_json_details_for_admin(false, false, &conn).await;
-                    assert_eq!(profile["useSecretsManager"], supported, "{context}");
-                    assert_eq!(profile["accessSecretsManager"], supported && *expected, "{context}");
-                    assert_eq!(details["accessSecretsManager"], supported && *expected, "{context}");
-                    // The server decides the same way as what it tells the clients
-                    let principal = SmPrincipal::User(member.user_uuid.clone());
-                    assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");
-                }
+            assert_eq!(org.to_json(&conn).await["useSecretsManager"], true);
+            for (member, expected) in &members {
+                let context = format!("{} {}", member.atype, member.status);
+                let profile = member.to_json(&conn).await;
+                let details = member.to_json_details_for_admin(false, false, &conn).await;
+                assert_eq!(profile["useSecretsManager"], true, "{context}");
+                assert_eq!(profile["accessSecretsManager"], *expected, "{context}");
+                assert_eq!(details["accessSecretsManager"], *expected, "{context}");
+                // The server decides the same way as what it tells the clients
+                let principal = SmPrincipal::User(member.user_uuid.clone());
+                assert_eq!(principal.is_admin_of(&org.uuid, &conn).await, *expected, "{context}");
+            }
+
+            // Off for the organization: for nobody
+            SmSwitch::test_set(&org.uuid, false, &conn).await;
+            assert_eq!(org.to_json(&conn).await["useSecretsManager"], false);
+            for (member, _) in &members {
+                let profile = member.to_json(&conn).await;
+                let details = member.to_json_details_for_admin(false, false, &conn).await;
+                assert_eq!(profile["useSecretsManager"], false);
+                assert_eq!(profile["accessSecretsManager"], false);
+                assert_eq!(details["accessSecretsManager"], false);
+                let principal = SmPrincipal::User(member.user_uuid.clone());
+                assert!(!principal.is_admin_of(&org.uuid, &conn).await);
             }
         });
     }

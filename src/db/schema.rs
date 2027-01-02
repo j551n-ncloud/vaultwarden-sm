@@ -420,6 +420,15 @@ table! {
 }
 
 table! {
+    sm_organizations (org_uuid) {
+        org_uuid -> Text,
+        enabled -> Bool,
+        changed_at -> Timestamp,
+        changed_by_member_uuid -> Nullable<Text>,
+    }
+}
+
+table! {
     sm_projects (uuid) {
         uuid -> Text,
         org_uuid -> Text,
@@ -457,6 +466,16 @@ table! {
         secret_changed_at -> Nullable<Timestamp>,
         secret_changed_by_service_account_uuid -> Nullable<Text>,
         secret_changed_by_member_uuid -> Nullable<Text>,
+        owner_member_uuid -> Nullable<Text>,
+    }
+}
+
+table! {
+    sm_personal_links (secret_uuid) {
+        secret_uuid -> Text,
+        cipher_uuid -> Text,
+        user_uuid -> Text,
+        member_uuid -> Nullable<Text>,
     }
 }
 
@@ -487,6 +506,22 @@ table! {
 table! {
     sm_access_policies (service_account_uuid, project_uuid) {
         service_account_uuid -> Text,
+        project_uuid -> Text,
+        can_write -> Bool,
+    }
+}
+
+table! {
+    sm_user_access_policies (member_uuid, project_uuid) {
+        member_uuid -> Text,
+        project_uuid -> Text,
+        can_write -> Bool,
+    }
+}
+
+table! {
+    sm_group_access_policies (group_uuid, project_uuid) {
+        group_uuid -> Text,
         project_uuid -> Text,
         can_write -> Bool,
     }
@@ -567,11 +602,15 @@ allow_tables_to_appear_in_same_query!(
     auth_requests,
     user_signature_key_pairs,
     webauthn_credentials,
+    sm_organizations,
     sm_projects,
     sm_secrets,
     sm_secret_links,
+    sm_personal_links,
     sm_secret_versions,
     sm_service_accounts,
     sm_access_policies,
     sm_access_tokens,
+    sm_user_access_policies,
+    sm_group_access_policies,
 );

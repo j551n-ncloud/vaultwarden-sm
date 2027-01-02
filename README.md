@@ -25,6 +25,34 @@ This project is not associated with Vaultwarden, Bitwarden or Bitwarden, Inc.
 The Secrets Manager is an implementation of our own. It does not contain code from the commercial modules of Bitwarden.
 This fork does not support the official `bws` tool of Bitwarden. Use `vwsm`.
 
+## Switch on the Secrets Manager
+
+The Secrets Manager is off for a new organization.
+Only an Owner can switch it on or off, for one organization at a time.
+There is no server setting for it.
+
+1. Sign in to the web vault as an Owner of the organization.
+2. Open "Secrets Manager".
+3. Click the button that switches it on.
+
+To switch it on with `vwsm`, run `vwsm admin enable <org>`.
+To switch it off with `vwsm`, run `vwsm admin disable <org>`.
+
+CAUTION: The released image of this fork does not know the switch.
+On that image, the Secrets Manager is on for every organization, also for one that an Owner switched off.
+Before you go back to that image, revoke the access tokens of each organization that is off.
+To do this, switch the organization on, revoke the tokens, and switch it off again.
+
+CAUTION: When it is off, the machine accounts of the organization cannot sign in or read secrets.
+
+While it is off, all other paths of the Secrets Manager answer 404 for the organization.
+The server deletes nothing.
+All data is available again after an Owner switches it on.
+
+An update needs no step.
+At each start, the server switches it on for an organization that has a project, secret or machine account.
+This applies only while no Owner made a decision for that organization.
+
 ## Versions
 
 | Part | Base |
@@ -36,8 +64,13 @@ The branch `secrets-manager` contains the changes. Its base is the official vers
 
 ## Limits
 
-- The Secrets Manager operates only with SQLite. With MySQL or PostgreSQL, it is off. The password vault then operates as usual.
-- Only Owners and Admins of an organization can use the Secrets Manager. Other members and groups have no access.
+- The Secrets Manager operates with SQLite, MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
+- Do not use `binlog_format=STATEMENT` on MySQL or MariaDB. The Secrets Manager then cannot save changes.
+- Do not use Galera, read replicas or a connection proxy in transaction mode. These setups are not tested.
+- The database can be busy for more than 5 seconds. A change then fails, and nothing is saved. Try again.
+- You cannot move the Secrets Manager data from SQLite to a different database.
+- CAUTION: Make a backup of your database before an update. Use the backup tool of your database.
+- Only Owners and Admins of an organization manage the Secrets Manager. Other members and groups get access per project.
 - An access token contains the key of the organization. Use a separate organization for machines.
 - No independent expert has examined the security of the code.
 

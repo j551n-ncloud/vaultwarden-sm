@@ -58,6 +58,8 @@ mod db;
 mod http_client;
 mod mail;
 mod ratelimit;
+#[cfg(all(test, sqlite))]
+mod sm_log_tests;
 mod sso;
 mod sso_client;
 mod storage;
@@ -88,6 +90,21 @@ async fn main() -> Result<(), Error> {
     create_dir(&CONFIG.tmp_folder(), "tmp folder");
 
     let pool = create_db_pool().await;
+    // Before anybody is served
+    match pool.get().await {
+        Ok(conn) => {
+            if let Err(e) = db::models::sm_check_schema(&conn).await {
+                error!(
+                    "Secrets Manager: this database was made by a development build of this server and its tables \
+                     don't fit. Start with another database, or restore the backup from before that build. \
+                     Database error: {e}"
+                );
+                exit(1);
+            }
+            db::models::sm_repair_at_start(&conn).await;
+        }
+        Err(e) => error!("Secrets Manager: no database connection for the repair at start: {e}"),
+    }
     schedule_jobs(pool.clone());
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
     db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
@@ -327,6 +344,10 @@ fn init_logging() -> Result<log::LevelFilter, Error> {
     for (path, level) in levels_override {
         let _ = default_levels.insert(path, level);
     }
+
+    // After the overrides, so that no `LOG_LEVEL` turns it on: Rocket logs the whole body of a request which it can't
+    // read, and that of the Secrets Manager can hold a value
+    default_levels.insert("vaultwarden::api::core::secrets_manager::_", log::LevelFilter::Off);
 
     if Some(&log::LevelFilter::Debug) == default_levels.get("lettre::transport::smtp") {
         println!(

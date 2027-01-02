@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use diesel::{
     prelude::*,
-    sql_types::{Nullable, Timestamp},
+    sql_types::{Bool, Nullable, Timestamp},
 };
 use serde_json::Value;
 
@@ -167,6 +167,8 @@ pub enum EventType {
     ProjectCreated = 2201,
     ProjectEdited = 2202,
     ProjectDeleted = 2203,
+    ProjectAccessChanged = 2290,   // Ours: the entry of a member or group
+    SecretsManagerSwitched = 2291, // Ours: on or off for the organization
     // ServiceAccountUserAdded = 2300, // Not supported
     // ServiceAccountUserRemoved = 2301, // Not supported
     // ServiceAccountGroupAdded = 2302, // Not supported
@@ -252,6 +254,16 @@ impl Event {
         }
     }
 
+    /// For somebody who isn't an Owner or Admin: an event of the password manager can name a secret, when a machine
+    /// account changed an entry together with it. Which secret belongs to which entry is not for them.
+    pub fn without_secrets_manager(mut self) -> Self {
+        self.secret_uuid = None;
+        self.project_uuid = None;
+        // Of the machine account which changed that entry
+        self.service_account_uuid = None;
+        self
+    }
+
     pub fn to_json(&self) -> Value {
         use crate::util::format_date;
 
@@ -286,6 +298,10 @@ impl Event {
 /// https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Core/AdminConsole/Services/Implementations/EventService.cs
 impl Event {
     pub const PAGE_SIZE: i64 = 30;
+
+    /// The types of the events of the Secrets Manager, which are only for Owners and Admins.
+    const SECRETS_MANAGER_TYPES: std::ops::Range<i32> =
+        EventType::SecretRetrieved as i32..EventType::SendCreatedText as i32;
 
     /// #############
     /// Basic Queries
@@ -361,6 +377,7 @@ impl Event {
         start: &NaiveDateTime,
         end: &NaiveDateTime,
         before: Option<NaiveDateTime>,
+        with_secrets_manager: bool,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
@@ -371,6 +388,12 @@ impl Event {
                 .filter(event::event_date.ge(start))
                 .filter(before.is_not_null().or(event::event_date.le(end)))
                 .filter(before.is_null().or(event::event_date.nullable().lt(before)))
+                .filter(
+                    with_secrets_manager
+                        .into_sql::<Bool>()
+                        .or(event::event_type.lt(Self::SECRETS_MANAGER_TYPES.start))
+                        .or(event::event_type.ge(Self::SECRETS_MANAGER_TYPES.end)),
+                )
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
@@ -392,6 +415,7 @@ impl Event {
         start: &NaiveDateTime,
         end: &NaiveDateTime,
         before: Option<NaiveDateTime>,
+        with_secrets_manager: bool,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
@@ -418,6 +442,12 @@ impl Event {
                     ),
                 )
                 .select(event::all_columns)
+                .filter(
+                    with_secrets_manager
+                        .into_sql::<Bool>()
+                        .or(event::event_type.lt(Self::SECRETS_MANAGER_TYPES.start))
+                        .or(event::event_type.ge(Self::SECRETS_MANAGER_TYPES.end)),
+                )
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
@@ -432,6 +462,7 @@ impl Event {
         start: &NaiveDateTime,
         end: &NaiveDateTime,
         before: Option<NaiveDateTime>,
+        with_secrets_manager: bool,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
@@ -443,6 +474,12 @@ impl Event {
                 .filter(event::event_date.ge(start))
                 .filter(before.is_not_null().or(event::event_date.le(end)))
                 .filter(before.is_null().or(event::event_date.nullable().lt(before)))
+                .filter(
+                    with_secrets_manager
+                        .into_sql::<Bool>()
+                        .or(event::event_type.lt(Self::SECRETS_MANAGER_TYPES.start))
+                        .or(event::event_type.ge(Self::SECRETS_MANAGER_TYPES.end)),
+                )
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
@@ -491,8 +528,8 @@ impl Event {
             .run(move |conn| {
                 let events = event::table
                     .filter(event::org_uuid.eq(org_uuid))
-                    .filter(event::event_type.ge(EventType::SecretRetrieved as i32))
-                    .filter(event::event_type.lt(EventType::SendCreatedText as i32))
+                    .filter(event::event_type.ge(Self::SECRETS_MANAGER_TYPES.start))
+                    .filter(event::event_type.lt(Self::SECRETS_MANAGER_TYPES.end))
                     .filter(event::event_date.ge(start))
                     .filter(event::event_date.le(end))
                     .order_by((event::event_date.desc(), event::uuid.desc()))
