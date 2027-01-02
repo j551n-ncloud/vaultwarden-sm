@@ -420,6 +420,14 @@ table! {
 }
 
 table! {
+    sm_member_access (membership_uuid) {
+        membership_uuid -> Text,
+        org_uuid -> Text,
+        allowed -> Bool,
+    }
+}
+
+table! {
     sm_organizations (org_uuid) {
         org_uuid -> Text,
         enabled -> Bool,
@@ -613,4 +621,5 @@ allow_tables_to_appear_in_same_query!(
     sm_access_tokens,
     sm_user_access_policies,
     sm_group_access_policies,
+    sm_member_access,
 );
